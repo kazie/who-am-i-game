@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { ConnectionStatus } from '../bridge/types'
+import type { ConnectionStatus } from '@kazie/event-bridge-client'
 import AppIcon from './AppIcon.vue'
 
 /** The one warning worth showing about the room's connection, if any. */

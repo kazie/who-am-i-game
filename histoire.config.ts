@@ -70,10 +70,11 @@ export default defineConfig({
     css: { postcss: { plugins: [scopeGameCss] } },
     resolve: {
       // Stories never get the real bridge, however they reach it (the router pulls in the
-      // room views): every import of BridgeClient gets a stand-in that refuses to connect.
+      // room views): every import of bridge/getBridge gets a stand-in that refuses to connect.
+      // If that file moves, change this too: a pattern that matches nothing is no error.
       alias: [
         {
-          find: /^.*\/bridge\/BridgeClient$/,
+          find: /^.*\/bridge\/getBridge$/,
           replacement: fileURLToPath(new URL('./src/bridge/noBridge.ts', import.meta.url)),
         },
       ],

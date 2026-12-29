@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { effectScope, onScopeDispose } from 'vue'
-import { MemoryHub } from '../bridge/MemoryBridge'
+import { MemoryHub } from '@kazie/event-bridge-client/memory'
 import { entries } from '../fixtures'
 import { memoryStorage } from '../game/storage'
 import { hostRoom, useRoom, type Room } from '../game/useRoom'
@@ -10,7 +10,7 @@ import ScreenBoard from './ScreenBoard.vue'
 
 /**
  * A whole game in one page: the room creator, two players and a presentation screen talk
- * over an in-memory bridge, so every button works without the eventbridge server running.
+ * over an in-memory bridge, so every button works without the event-bridge server running.
  */
 const CODE = 'K7QXP'
 const hub = new MemoryHub()

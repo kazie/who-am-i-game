@@ -1,5 +1,5 @@
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import type { Bridge } from '../bridge/types'
+import type { Bridge } from '@kazie/event-bridge-client'
 import type { GameState } from './protocol'
 import { acceptSnapshot, isStateMessage, roomTopic } from './protocol'
 import { AWAY_AFTER_MS } from './reducer'

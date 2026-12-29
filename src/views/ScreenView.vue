@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRouter } from 'vue-router'
-import { getBridge } from '../bridge/BridgeClient'
+import { getBridge } from '../bridge/getBridge'
 import BadRoomCode from '../components/BadRoomCode.vue'
 import RoomStatusBanners from '../components/RoomStatusBanners.vue'
 import ScreenBoard from '../components/ScreenBoard.vue'

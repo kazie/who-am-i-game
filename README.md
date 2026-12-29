@@ -82,12 +82,11 @@ played by the real game rules (`src/example/bigCats.ts`), so it never goes out o
 
 ## Running it
 
-The game needs [araisan-meme-eventbridge](https://github.com/kazie/araisan-meme-eventbridge)
-as its message relay:
+The game needs [event-bridge](https://github.com/kazie/event-bridge) as its message relay:
 
 ```sh
-# in ../araisan-meme-eventbridge
-./gradlew runDebugExecutableHost            # ws://localhost:8080/ws
+# in a checkout of event-bridge
+nix develop --command just dev              # ws://localhost:8080/ws
 ```
 
 Then, in this repo. With [Nix](https://nixos.org), `nix develop` (or `direnv allow`, thanks to
@@ -147,6 +146,8 @@ page connect to a `wss://` bridge. Build with `VITE_BRIDGE_URL=wss://your-bridge
 ## How it works
 
 - Each room is one bridge topic, `who-am-i/<CODE>`. Nothing else on the bridge is touched.
+  The connection, with its reconnecting, is event-bridge's own client,
+  [`@kazie/event-bridge-client`](https://github.com/kazie/event-bridge/blob/master/client/README.md).
 - The bridge only relays live messages: it has no history, presence or auth. Because of
   that, **one player's tab is the relay** and holds the state: the creator's, to begin with.
   That player is also the host: the reducer lets the host skip any turn and remove any player,
@@ -179,7 +180,7 @@ page connect to a `wss://` bridge. Build with `VITE_BRIDGE_URL=wss://your-bridge
   ("Add to Home Screen").
 - Every client receives every assignment and the UI hides your own. Someone could peek
   in devtools, which is fine for a party game.
-- **Trust:** the eventbridge has no authentication, so the game trusts everyone who can
+- **Trust:** the bridge has no authentication, so the game trusts everyone who can
   publish on the bridge. Incoming messages are checked for shape and safe links, so a broken
   or malicious message can't crash the page or plant a `javascript:` link. But anyone on the
   bridge can impersonate the relay: a fake snapshot with a higher version that names any
@@ -192,7 +193,7 @@ page connect to a `wss://` bridge. Build with `VITE_BRIDGE_URL=wss://your-bridge
 
 ```
 src/
-  bridge/      BridgeClient (WebSocket, reconnect) and MemoryBridge (tests/stories)
+  bridge/      getBridge (this tab's connection) and its stand-in for stories
   game/        protocol types, reducer, assignment, packs, Wikipedia lookup, useRoom, alerts
   components/  UI components plus *.story.vue for Histoire
   views/       Home and Room routes
@@ -202,11 +203,12 @@ src/
 
 `.github/workflows/ci.yml` runs lint, typecheck, tests, the app build and the story build on
 every push and pull request. On `master` it publishes the **Histoire stories** to **GitHub
-Pages**. The game itself is not deployed: it needs a running eventbridge.
+Pages**. The game itself is not deployed: it needs a running bridge.
 
 One-time setup in the GitHub repository: **Settings → Pages → Build and deployment →
 Source:** choose **GitHub Actions**.
 
-The stories need no server: inside Histoire the bridge module is swapped for one that refuses
-to connect (`histoire.config.ts`), and stories use the in-memory `MemoryHub`. Preview the
-published site with `pnpm story:build && pnpm story:preview`.
+The stories need no server: inside Histoire `src/bridge/getBridge.ts` is swapped for a stand-in
+that refuses to connect (`histoire.config.ts`), and stories use the in-memory `MemoryHub` from
+`@kazie/event-bridge-client/memory`. Preview the published site with
+`pnpm story:build && pnpm story:preview`.

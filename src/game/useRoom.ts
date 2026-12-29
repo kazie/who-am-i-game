@@ -1,5 +1,5 @@
 import { computed, onScopeDispose, ref } from 'vue'
-import type { Bridge } from '../bridge/types'
+import type { Bridge } from '@kazie/event-bridge-client'
 import { randomId } from './ids'
 import type { ClientMessage, Entry, GameState, StateMessage } from './protocol'
 import { followRoom, HEARTBEAT_MS } from './followRoom'

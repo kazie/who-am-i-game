@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onScopeDispose } from 'vue'
 import { useRouter } from 'vue-router'
-import { getBridge } from '../bridge/BridgeClient'
+import { getBridge } from '../bridge/getBridge'
 import BadRoomCode from '../components/BadRoomCode.vue'
 import RoomScreen from '../components/RoomScreen.vue'
 import { isRoomCode, normalizeRoomCode } from '../game/ids'
