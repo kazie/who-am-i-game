@@ -1,5 +1,5 @@
 import { computed, ref, shallowRef } from 'vue'
-import type { ConnectionStatus } from '../bridge/types'
+import type { ConnectionStatus } from '@kazie/event-bridge-client'
 import type { GameState } from '../game/protocol'
 import { playerById } from '../game/reducer'
 import type { Identity, Room } from '../game/useRoom'

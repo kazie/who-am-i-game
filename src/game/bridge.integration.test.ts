@@ -1,12 +1,12 @@
 // @vitest-environment node
 /**
- * Plays a round over a real araisan-meme-eventbridge.
+ * Plays a round over a real event-bridge.
  * Skipped unless BRIDGE_URL is set, e.g.
  *   BRIDGE_URL=ws://localhost:8080/ws pnpm test bridge.integration
  */
 import { afterAll, describe, expect, it } from 'vitest'
 import { effectScope } from 'vue'
-import { BridgeClient } from '../bridge/BridgeClient'
+import { BridgeClient } from '@kazie/event-bridge-client'
 import { randomRoomCode } from './ids'
 import { identityOf } from './reducer'
 import { useScreen } from './useScreen'
@@ -23,7 +23,7 @@ async function until(what: string, check: () => boolean, ms = 4000) {
   }
 }
 
-describe.skipIf(!url)('real eventbridge', () => {
+describe.skipIf(!url)('real event-bridge', () => {
   const scope = effectScope()
   const clients: BridgeClient[] = []
   afterAll(() => {

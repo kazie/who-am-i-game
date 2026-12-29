@@ -1,4 +1,4 @@
-import type { Bridge } from '../bridge/types'
+import type { Bridge } from '@kazie/event-bridge-client'
 import { followRoom } from './followRoom'
 import { randomId } from './ids'
 import type { ClientMessage } from './protocol'

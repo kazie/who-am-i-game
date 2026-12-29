@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import { effectScope, nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
-import { MemoryHub, type MemoryBridge } from '../bridge/MemoryBridge'
+import type { Bridge, ConnectionStatus } from '@kazie/event-bridge-client'
+import { MemoryHub } from '@kazie/event-bridge-client/memory'
 import RoomScreen from '../components/RoomScreen.vue'
 import { withRouter } from '../testRouter'
 import { roomTopic } from './protocol'
@@ -23,6 +24,11 @@ import { useScreen } from './useScreen'
 const flush = async () => {
   for (let i = 0; i < 5; i++) await Promise.resolve()
   await nextTick()
+}
+
+/** Only the bridge itself changes its status: this plays a connection that drops or returns. */
+function setStatus(bridge: Bridge, status: ConnectionStatus) {
+  ;(bridge as { status: ConnectionStatus }).status = status
 }
 
 describe('useRoom over the in-memory bridge', () => {
@@ -48,7 +54,7 @@ describe('useRoom over the in-memory bridge', () => {
   }
 
   /** What a client has published so far (it still goes out). */
-  const sent = (spy: MockInstance<MemoryBridge['publish']>) => spy.mock.calls.map((c) => c[1])
+  const sent = (spy: MockInstance<Bridge['publish']>) => spy.mock.calls.map((c) => c[1])
 
   /** A seat check that waits until the test answers it. */
   function deferredSeats() {
@@ -203,7 +209,7 @@ describe('useRoom over the in-memory bridge', () => {
   it('says hello again when a snapshot does not list them (first hello was lost)', async () => {
     const { host } = await threePlayers()
     const bridge = hub.createClient()
-    const publish = vi.spyOn(bridge, 'publish').mockImplementationOnce(() => {}) // lost
+    const publish = vi.spyOn(bridge, 'publish').mockImplementationOnce(() => false) // lost
     const storage = memoryStorage()
     joinRoom('ABCDE', 'Dana', storage)
     const dana = open('ABCDE', storage, bridge).room
@@ -370,12 +376,12 @@ describe('useRoom over the in-memory bridge', () => {
 
   it('picks up a connection that opened during the seat check', async () => {
     const bridge = hub.createClient()
-    bridge.status = 'connecting'
+    setStatus(bridge, 'connecting')
     const { seats, answer } = deferredSeats()
     const storage = memoryStorage()
     joinRoom('ABCDE', 'Dana', storage)
     const room = open('ABCDE', storage, bridge, { seats }).room
-    bridge.status = 'open' // opened while we weren't listening yet
+    setStatus(bridge, 'open') // opened while we weren't listening yet
     answer(true)
     await flush()
     expect(room.connection.value).toBe('open')
@@ -386,8 +392,8 @@ describe('useRoom over the in-memory bridge', () => {
     expect(bob.hostAlive.value).toBe(true)
     tabs.host.scope.stop()
     // Offline tabs never take over; on their own they can only tell the relay is gone.
-    tabs.bob.bridge.status = 'connecting'
-    tabs.chen.bridge.status = 'connecting'
+    setStatus(tabs.bob.bridge, 'connecting')
+    setStatus(tabs.chen.bridge, 'connecting')
     vi.advanceTimersByTime(AWAY_AFTER_MS + HEARTBEAT_MS)
     await flush()
     expect(bob.hostAlive.value).toBe(false)
@@ -510,7 +516,7 @@ describe('useRoom over the in-memory bridge', () => {
       await flush()
       tabs.host.scope.stop()
       // Nobody hears Bob take over, so Chen takes over as well.
-      const mute = vi.spyOn(tabs.bob.bridge, 'publish').mockImplementation(() => {})
+      const mute = vi.spyOn(tabs.bob.bridge, 'publish').mockImplementation(() => false)
       const chenSends = vi.spyOn(tabs.chen.bridge, 'publish')
       await vi.advanceTimersByTimeAsync(AWAY_AFTER_MS + TAKEOVER_STAGGER_MS + HEARTBEAT_MS)
       await flush()
