@@ -1,3 +1,5 @@
+import type { Member } from '@kazie/event-bridge-client'
+
 /** `finished` ends a round; `over` ends the whole game, with a winner. */
 export type Phase = 'lobby' | 'writing' | 'playing' | 'finished' | 'over'
 
@@ -25,8 +27,8 @@ export interface Entry {
 export interface Player {
   id: string
   name: string
-  /** Host clock, ms. */
-  lastSeen: number
+  /** Their connection has been gone for a while. The relay keeps this, from the room's members. */
+  away?: true
   /** Joined after the cards were dealt: watches until the next round. */
   spectator: boolean
   entry?: Entry
@@ -44,8 +46,8 @@ export interface GameState {
   code: string
   theme: string
   /**
-   * The host: the player whose tab holds the state and relays it (the bridge has no memory).
-   * It starts as the room's creator and passes on when that tab leaves or goes quiet. Always
+   * The host: the player whose tab relays the room, so the only one that changes this state.
+   * It starts as the room's creator and passes on when that tab leaves or is gone. Always
    * one of the players. Besides everyone's buttons, the host can move anyone's turn on and
    * remove anyone, for when someone forgets a button or drops out.
    */
@@ -88,14 +90,12 @@ export interface GameState {
   closed?: true
   /** Incremented by the relay on every change, and when the relay changes. */
   version: number
-  /** Relay clock when this snapshot was sent, ms. */
-  sentAt: number
 }
 
-/** Messages any player (the room creator included) sends over the room topic. */
+/** What a player does. The relay runs it through the reducer; the others send it to the relay. */
 export type ClientMessage =
+  /** Not sent: the relay says it for every new member of the room who has a name (`helloFrom`). */
   | { type: 'hello'; from: string; name: string }
-  | { type: 'ping'; from: string }
   | { type: 'leave'; from: string }
   | { type: 'startWriting'; from: string }
   | { type: 'submit'; from: string; entry: Entry }
@@ -112,24 +112,19 @@ export type ClientMessage =
   | { type: 'pass'; from: string }
   | { type: 'endVote'; from: string; end: boolean }
   | { type: 'finishVote'; from: string; finish: boolean }
-  /** A presentation screen asking for a snapshot; it never becomes a player. */
-  | { type: 'watch'; from: string }
   /** The host removes anyone; everyone else only spectators, or players away before the deal. */
   | { type: 'kick'; from: string; playerId: string }
   /** With a pack id, the next round uses that pack and skips writing. */
   | { type: 'newRound'; from: string; theme: string; pack?: string }
 
-export interface StateMessage {
-  type: 'state'
-  /**
-   * The sending tab's player. Informational only: a handoff snapshot comes from the old
-   * relay but names the new one in `state.hostId`.
-   */
-  from: string
-  state: GameState
-}
+/**
+ * What a member of the room tells the others (the bridge's `info`): their name, or `null` for
+ * presentation screens and for those who haven't typed one yet.
+ */
+export type MemberInfo = { name: string } | null
 
-export const roomTopic = (code: string) => `who-am-i/${code}`
+/** The 2 is for bridge rooms: tabs from before them talk in another way, under the old topic. */
+export const roomTopic = (code: string) => `who-am-i/2/${code}`
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
 
@@ -183,18 +178,22 @@ export function isClientMessage(v: unknown): v is ClientMessage {
       return (
         isString(v.theme, LIMITS.theme) && (v.pack === undefined || isString(v.pack, LIMITS.pack))
       )
-    case 'ping':
     case 'leave':
     case 'startWriting':
     case 'deal':
     case 'guess':
     case 'withdrawGuess':
     case 'pass':
-    case 'watch':
       return true
     default:
       return false
   }
+}
+
+/** The hello of a member with a valid name, or undefined: anyone can join with any info. */
+export function helloFrom({ id, info }: Member): ClientMessage | undefined {
+  const hello = { type: 'hello', from: id, name: isObject(info) ? info.name : undefined }
+  return isClientMessage(hello) ? hello : undefined
 }
 
 const PHASES: readonly Phase[] = ['lobby', 'writing', 'playing', 'finished', 'over']
@@ -209,7 +208,7 @@ const isPlayer = (v: unknown) =>
   isObject(v) &&
   isPlayerId(v.id) &&
   typeof v.name === 'string' &&
-  typeof v.lastSeen === 'number' &&
+  (v.away === undefined || v.away === true) &&
   typeof v.spectator === 'boolean' &&
   typeof v.solved === 'boolean' &&
   (v.entry === undefined || isEntry(v.entry))
@@ -220,15 +219,13 @@ const isGuess = (v: unknown) =>
   isObject(v) && isPlayerId(v.playerId) && isRecordOf(v.votes, (x) => typeof x === 'boolean')
 
 /**
- * Anyone can publish on a room topic, so a snapshot is checked as strictly as a
- * submission: everything the UI renders or counts must have the right shape, and every
- * entry's links must be http(s). That keeps a bad snapshot from breaking the page or
+ * Anyone can set a room's state, so it is checked as strictly as a submission:
+ * everything the UI renders or counts must have the right shape, and every
+ * entry's links must be http(s). That keeps a bad state from breaking the page or
  * planting a dangerous link. It does NOT prove who sent it: the bridge has no
  * authentication, so see "Trust" in the README.
  */
-export function isStateMessage(v: unknown): v is StateMessage {
-  if (!isObject(v) || v.type !== 'state' || typeof v.from !== 'string') return false
-  const s = v.state
+export function isGameState(s: unknown): s is GameState {
   return (
     isObject(s) &&
     typeof s.code === 'string' &&
@@ -236,7 +233,6 @@ export function isStateMessage(v: unknown): v is StateMessage {
     typeof s.hostId === 'string' &&
     PHASES.includes(s.phase as Phase) &&
     typeof s.version === 'number' &&
-    typeof s.sentAt === 'number' &&
     Array.isArray(s.players) &&
     s.players.every(isPlayer) &&
     isStringArray(s.kicked) &&
@@ -256,13 +252,13 @@ export function isStateMessage(v: unknown): v is StateMessage {
 }
 
 /**
- * The snapshot a tab should switch to, or undefined to ignore it. Every tab uses the same
- * rule, the relay's included, so they all agree on one room even when two tabs relay at
- * once for a moment (after a takeover): the higher version wins, then the lower relay id.
- * A relay that accepts another relay's snapshot steps down.
+ * The state a tab should switch to, or undefined to ignore what the room has. Every tab uses
+ * the same rule, the relay's included, so they all agree on one room even when two tabs relay
+ * at once for a moment (after a takeover): the higher version wins, then the lower relay id.
+ * A relay that accepts another relay's state steps down.
  *
  * The relay changes (handoff, takeover) always bump the version, so a stale relay that
- * comes back is behind and gets ignored. This keeps out stale and mismatched snapshots,
+ * comes back is behind and gets ignored. This keeps out stale and mismatched states,
  * not a deliberate impostor: see "Trust" in the README.
  */
 export function acceptSnapshot(
@@ -270,9 +266,8 @@ export function acceptSnapshot(
   data: unknown,
   code: string,
 ): GameState | undefined {
-  if (!isStateMessage(data)) return undefined
-  const next = data.state
-  if (next.code !== code) return undefined
+  if (!isGameState(data) || data.code !== code) return undefined
+  const next = data
   // A relay is always one of the players.
   if (!next.players.some((p) => p.id === next.hostId)) return undefined
   if (!current || next.version > current.version) return next

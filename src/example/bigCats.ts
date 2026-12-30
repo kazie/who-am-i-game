@@ -25,8 +25,6 @@ export interface ExampleStep {
   state: GameState
 }
 
-const T0 = 1_760_000_000_000
-
 const PLAYERS = [
   ['alice', 'Alice'],
   ['bob', 'Bob'],
@@ -48,12 +46,11 @@ class Script {
       theme: 'Big cats',
       hostId: 'alice',
       hostName: 'Alice',
-      now: T0,
     })
   }
 
   do(...actions: ClientMessage[]) {
-    for (const a of actions) this.state = reduce(this.state, a, { now: T0, rng: this.rng })
+    for (const a of actions) this.state = reduce(this.state, a, { rng: this.rng })
     return this
   }
 

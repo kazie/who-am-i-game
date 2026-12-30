@@ -7,7 +7,7 @@ you. Ask yes/no questions out loud (in the room or on a video call) until you wo
 
 Every player has the same buttons, and the group decides together. The player who created the
 room is also the **host**: if someone forgets to press a button or drops out, the host can move
-their turn on or remove them. If the host's tab leaves or goes quiet, hosting passes to the
+their turn on or remove them. If the host's tab leaves or is gone for a while, hosting passes to the
 player whose tab takes over running the room (see "How it works"), so there is always a host.
 
 1. **Create a room.** Someone picks a theme ("Famous scientists", "Animals", …) and shares the
@@ -145,50 +145,60 @@ page connect to a `wss://` bridge. Build with `VITE_BRIDGE_URL=wss://your-bridge
 
 ## How it works
 
-- Each room is one bridge topic, `who-am-i/<CODE>`. Nothing else on the bridge is touched.
+- Each room is one bridge topic, `who-am-i/2/<CODE>`. Nothing else on the bridge is touched.
   The connection, with its reconnecting, is event-bridge's own client,
-  [`@kazie/event-bridge-client`](https://github.com/kazie/event-bridge/blob/master/client/README.md).
-- The bridge only relays live messages: it has no history, presence or auth. Because of
-  that, **one player's tab is the relay** and holds the state: the creator's, to begin with.
-  That player is also the host: the reducer lets the host skip any turn and remove any player,
-  and otherwise it applies the same rules to its own clicks as to everyone else's.
-  Players send small messages (`hello`, `submit`, `deal`, `guess`, `vote`, `pass`,
-  `endVote`, …). The relay runs them through a pure reducer
-  (`src/game/reducer.ts`) and broadcasts a full state snapshot after every change and every
-  10 s. Players keep saying `hello` until a snapshot lists them, because the
-  bridge drops anything sent before the relay subscribed.
-- A player that hasn't been heard from for 75 s shows as _away_ (hidden tabs only get timers about once a minute, so a tab also checks in as soon as it is visible again). Players also see a
-  warning when the relay tab goes quiet. Anyone can remove a player who is watching, or who
-  went away before the cards were dealt; the host (the relay) can remove anyone. Removed players stay out unless they join again as a new
-  player. A player removed, or leaving, while the cards are out leaves the card they wrote
-  behind (`departed` in the state) until the next round, so nobody loses the card they are
-  guessing.
+  [`@kazie/event-bridge-client`](https://github.com/kazie/event-bridge/blob/master/client/README.md),
+  and the topic is one of its **rooms**: the bridge keeps the room's latest state, and knows who
+  is there.
+- The bridge knows no rules. **One player's tab is the relay**, the only one that changes the
+  state: the creator's, to begin with. That player is also the host: the reducer lets the host
+  skip any turn and remove any player, and otherwise it applies the same rules to its own clicks
+  as to everyone else's. Players send small messages (`submit`, `deal`, `guess`, `vote`, `pass`,
+  `endVote`, …). The relay runs them through a pure reducer (`src/game/reducer.ts`) and sets the
+  room's state after every change. Whoever joins or reconnects gets the latest from the bridge,
+  also while the relay is away.
+- Everyone joins the bridge's room as a member, with their player id and name. The relay makes a
+  player of every member who has a name and isn't one yet. Presentation screens, and people who
+  haven't typed a name, are members without one.
+- A player whose connection has been gone for 60 s (`AWAY_AFTER_MS` in `src/game/followRoom.ts`)
+  shows as _away_. The relay notes that in the state, so that everyone counts votes the same. The
+  bridge itself needs 5 s to notice a closed tab, and over a minute for a phone that vanished.
+  When the bridge restarts, everyone is missing for a few seconds, so the wait only runs while
+  connected, and starts over after a reconnect. Anyone can remove a player who is watching,
+  or who went away before the cards were dealt; the host (the relay) can remove anyone. Removed
+  players stay out unless they join again as a new player. A player removed, or leaving, while the
+  cards are out leaves the card they wrote behind (`departed` in the state) until the next round,
+  so nobody loses the card they are guessing.
 - **The relay moves on when its tab does.** If the relay player leaves, their tab hands the
-  room to the next player who is around (in seat order; spectators never relay). If the relay
-  tab goes quiet instead (crashed, closed, laptop asleep), the first player in line takes
-  over after about 75–85 s, the next one 20 s later if that didn't happen, and so on. Every
-  change of relay bumps the snapshot version, and every tab, the relay's included, follows
-  the highest version (ties go to the lower player id). So a relay tab that comes back
-  late sees the newer snapshots and steps down instead of rolling the room back. The room
-  only ends when the relay leaves and nobody else is around.
+  room to the next player who is around (in seat order; spectators never relay). If the relay's
+  connection is gone for those 60 s instead (crashed, closed, laptop asleep), the first active
+  player in seat order who is there takes over. Everyone sees the same members, so it is clear who
+  that is. Every change of the state raises its version, and every tab, the relay's included,
+  follows the highest version (ties go to the lower player id). So a relay tab that comes back
+  late sees the newer state and steps down instead of rolling the room back.
+- **A room without any of its players is closed.** The last one to leave marks it as closed. If
+  they all just disappear, newcomers and screens see it as closed after the same 60 s, until one
+  of the players comes back. The bridge forgets the state two days after its last change.
 - Seats live in `sessionStorage`. Reloading a tab keeps your seat, and a reloaded relay
-  tab resumes the room, if it is still the relay. The app reminds whoever relays to keep
-  their tab open.
+  tab resumes the room, if it is still the relay. The relay also keeps a copy of the state there,
+  for when the bridge has lost it. The app reminds whoever relays to keep their tab open.
 - The relay's tab, every player during a round, and the presentation screen ask the browser
   to keep the screen on (Screen Wake Lock, on `https` or `localhost`), so a device going to
   sleep doesn't stall the room. The app has a web app manifest, so phones can install it
   ("Add to Home Screen").
 - Every client receives every assignment and the UI hides your own. Someone could peek
   in devtools, which is fine for a party game.
-- **Trust:** the bridge has no authentication, so the game trusts everyone who can
-  publish on the bridge. Incoming messages are checked for shape and safe links, so a broken
-  or malicious message can't crash the page or plant a `javascript:` link. But anyone on the
-  bridge can impersonate the relay: a fake snapshot with a higher version that names any
-  player as relay takes over or freezes a room. Run the bridge where only your players can
-  reach it. Fixing this properly needs publish rights in the bridge (only the relay may
-  publish snapshots to its room) or signed snapshots. Right after a takeover, two tabs may
-  relay for a moment; they settle within a heartbeat, and a click that reached only the
-  losing one is lost.
+- **Trust:** the bridge has no authentication, so the game trusts everyone who can reach it. The
+  room's state, its members' names and all messages are checked for shape and safe links, so a
+  broken or malicious one can't crash the page or plant a `javascript:` link, and the relay
+  replaces a state that is broken or older than its own. But anyone who knows the room code can
+  impersonate the relay: a fake state with a higher version that names any player as relay takes
+  over or freezes a room. They can also join under another player's id, or send messages in their
+  name. The state, with everyone's cards, stays on the bridge for up to two days. Run the bridge
+  where only your players can reach it. Fixing this properly needs rights in the bridge (only the
+  relay may set its room's state) or signed states. If two tabs ever relay at the same moment,
+  they settle as soon as they see each other's state, and a click that reached only the losing
+  one is lost.
 - Anyone can join while entries are still being written. Anyone who joins after the cards are dealt watches as a spectator until the next round.
 
 ```

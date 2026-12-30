@@ -9,7 +9,7 @@ import PlayerList from './PlayerList.vue'
     <Variant title="Lobby">
       <PlayerList :state="lobbyState" me-id="p1" @kick="logEvent('kick', $event)" />
     </Variant>
-    <!-- Chen has been quiet for a minute, so anyone may remove her. -->
+    <!-- Chen is away, so anyone may remove them. -->
     <Variant title="Writing (Chen is away)">
       <PlayerList :state="writingState" me-id="p2" @kick="logEvent('kick', $event)" />
     </Variant>

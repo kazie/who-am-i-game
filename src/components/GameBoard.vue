@@ -35,7 +35,7 @@ const cards = computed(() => {
       // Your own card stays secret only while the round is being played.
       hidden: isMe && !p.solved && s.phase === 'playing',
       ...cardOf(s, p.id),
-      away: isAway(p, s.sentAt),
+      away: isAway(p),
       turn: s.phase === 'playing' && s.turn === p.id,
       guessing: s.guess?.playerId === p.id,
       turns: turnsOf(s, p.id),

@@ -25,7 +25,7 @@ const relayName = computed(
 const site = siteUrl()
 const joinUrl = screen ? roomLink(router, code, site) : undefined
 // A TV or a shared window shouldn't dim in the middle of the game, or at the winner.
-useWakeLock(() => state.value !== null && !state.value.closed)
+useWakeLock(() => state.value !== null && !screen?.closed.value)
 </script>
 
 <template>
@@ -41,7 +41,7 @@ useWakeLock(() => state.value !== null && !state.value.closed)
       :connection="screen.connection.value"
       :host-alive="screen.hostAlive.value"
       :relay-name="relayName"
-      :closed="state.closed"
+      :closed="screen.closed.value"
       :relay-changed="screen.relayChanged.value"
     />
     <ScreenBoard v-if="state" :state="state" :join-url="joinUrl" :site-url="site" />

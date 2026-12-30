@@ -1,17 +1,16 @@
-import { computed, onScopeDispose, ref } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
 import type { Bridge } from '@kazie/event-bridge-client'
+import { followRoom } from './followRoom'
 import { randomId } from './ids'
-import type { ClientMessage, Entry, GameState, StateMessage } from './protocol'
-import { followRoom, HEARTBEAT_MS } from './followRoom'
-import { isClientMessage, roomTopic } from './protocol'
+import type { ClientMessage, Entry, GameState } from './protocol'
+import { helloFrom, isClientMessage } from './protocol'
 import {
-  AWAY_AFTER_MS,
-  can,
+  activePlayers,
   createRoom,
-  nextRelays,
+  isAway,
+  markAway,
   playerById,
   reduce,
-  shiftClock,
   takeOver,
 } from './reducer'
 import type { SeatGuard } from './seats'
@@ -26,29 +25,21 @@ export interface Identity {
 export interface RoomDeps {
   bridge: Bridge
   storage: KeyValueStorage
-  now?: () => number
   rng?: () => number
   /** Detects duplicated tabs; without it every tab is trusted with its stored seat. */
   seats?: SeatGuard
 }
 
-export { HEARTBEAT_MS }
-
-/**
- * When the relay goes quiet, the first player in line takes over after AWAY_AFTER_MS, the
- * next one this much later, and so on: by then they normally hear the first one's snapshot.
- */
-export const TAKEOVER_STAGGER_MS = 2 * HEARTBEAT_MS
-
+/** The 2 is for bridge rooms, as in `roomTopic`: seats from before them stay behind. */
 export const storageKeys = {
-  identity: (code: string) => `who-am-i:${code}:me`,
-  state: (code: string) => `who-am-i:${code}:state`,
+  identity: (code: string) => `who-am-i/2:${code}:me`,
+  state: (code: string) => `who-am-i/2:${code}:state`,
 }
 
 /** Creates a room in this tab, which starts as its relay. */
 export function hostRoom(
   opts: { code: string; theme: string; name: string; pack?: string },
-  deps: Pick<RoomDeps, 'storage' | 'now'>,
+  deps: Pick<RoomDeps, 'storage'>,
 ) {
   const playerId = randomId()
   const state = createRoom({
@@ -57,7 +48,6 @@ export function hostRoom(
     hostId: playerId,
     hostName: opts.name,
     pack: opts.pack,
-    now: (deps.now ?? Date.now)(),
   })
   const identity: Identity = { playerId, name: opts.name.trim() }
   writeJson(deps.storage, storageKeys.identity(opts.code), identity)
@@ -75,51 +65,34 @@ export function joinRoom(code: string, name: string, storage: KeyValueStorage) {
 }
 
 /**
- * Saved lastSeen times are stale (pings aren't persisted, and the tab was gone): treat
- * everyone as just seen, or they would all count as away until their next ping.
- */
-function resume(state: GameState, now: number): GameState {
-  return { ...state, players: state.players.map((p) => ({ ...p, lastSeen: now })) }
-}
-
-/**
  * One player's view of a room. One player's tab is also the relay (the creator's, until it
- * leaves or goes quiet): it owns the state, runs every message (its own included) through
- * the reducer and broadcasts snapshots.
+ * leaves or is gone): it runs every message (its own included) through the reducer and sets
+ * the room's state, which the bridge keeps for everyone.
  */
 export function useRoom(code: string, deps: RoomDeps) {
-  const { bridge, storage } = deps
-  const now = deps.now ?? Date.now
-  const rng = deps.rng ?? Math.random
-  const topic = roomTopic(code)
+  const { bridge, storage, rng } = deps
   const identityKey = storageKeys.identity(code)
   const stateKey = storageKeys.state(code)
 
   const identity = ref<Identity | null>(readJson<Identity>(storage, identityKey))
   const myId = () => identity.value?.playerId
 
-  // Only the relay keeps the state. A tab that relayed before a reload resumes it; if the
-  // relay moved on meanwhile, its snapshots win (higher version) and this tab follows.
+  // The relay's own copy, for when the bridge has lost the state. If the relay moved on
+  // meanwhile, the bridge's state wins (higher version) and this tab follows.
   const stored = readJson<GameState>(storage, stateKey)
-  const saved = stored && stored.hostId === myId() ? resume(stored, now()) : null
-  if (stored && !saved) storage.removeItem(stateKey)
+  const saved = stored && stored.hostId === myId() ? stored : null
 
   const room = followRoom(
     code,
-    { bridge, now },
+    bridge,
     {
       isRelay: () => isRelay.value,
       onMessage: (data) => isClientMessage(data) && data.from !== myId() && dispatch(data),
-      onSnapshot,
-      onRival: () => broadcast(),
-      onWake,
-      onOpen: greet,
-      onBeat: beat,
+      onChange: tend,
     },
     saved,
   )
   const { state } = room
-  let lastHello = { version: -1, at: 0 }
 
   const isRelay = computed(() => state.value !== null && state.value.hostId === myId())
   const me = computed(() => (state.value ? playerById(state.value, myId()) : undefined))
@@ -128,124 +101,55 @@ export function useRoom(code: string, deps: RoomDeps) {
     return id !== undefined && (state.value?.kicked.includes(id) ?? false)
   })
 
+  watch(
+    state,
+    (s) => (isRelay.value ? writeJson(storage, stateKey, s) : storage.removeItem(stateKey)),
+    { flush: 'sync' },
+  )
+
   // ---- relay (one player's tab) ----
 
-  function publishState() {
-    if (!state.value) return
-    state.value = { ...state.value, sentAt: now() }
-    const s = state.value
-    const msg: StateMessage = { type: 'state', from: myId() ?? s.hostId, state: s }
-    // A stale snapshot is useless: a fresh one goes out on reconnect. Except the last one
-    // this tab sends, closing the room or handing it on: nothing would resend that, so it
-    // is queued until we are back online.
-    const last = s.closed === true || s.hostId !== myId()
-    bridge.publish(topic, msg, { echo: false, volatile: !last })
-  }
-
-  function broadcast() {
-    if (isRelay.value) publishState()
-  }
-
-  /** This tab relays from now on: from a handoff, or by taking over. */
-  function becomeRelay(s: GameState) {
-    state.value = s
-    writeJson(storage, stateKey, s)
-    publishState()
+  function commit(next: GameState) {
+    if (next !== state.value) room.setState(next)
   }
 
   function dispatch(msg: ClientMessage) {
-    const before = state.value
-    if (!before || !isRelay.value) return
-    const next = reduce(before, msg, { now: now(), rng })
-    state.value = next
-    // Same version: at most lastSeen changed (a ping), which rides on the next heartbeat.
-    const changed = next.version !== before.version
-    if (changed) {
-      // Leaving hands the room on: then it is no longer ours to keep.
-      if (next.hostId === myId()) writeJson(storage, stateKey, next)
-      else storage.removeItem(stateKey)
-    }
-    // A hello or watch always gets a snapshot, so (re)joining players and screens catch up.
-    if (changed || msg.type === 'hello' || msg.type === 'watch') publishState()
-  }
-
-  function onSnapshot(next: GameState) {
-    if (next.hostId === myId()) {
-      // The relay left and handed the room to us. Its lastSeen times are on its clock.
-      becomeRelay(shiftClock(next, now() - next.sentAt))
-      return
-    }
-    // If we were relaying, a newer relay won: stop keeping the state.
-    storage.removeItem(stateKey)
-    maybeHello(next)
+    if (state.value && isRelay.value) commit(reduce(state.value, msg, { rng }))
   }
 
   /**
-   * The relay has been quiet too long (crashed, closed, asleep): the first player in line
-   * who is around takes over, the next one a bit later if that didn't happen, and so on.
+   * Keeps the players in step with the room's members: new ones with a name become players,
+   * and those who have been gone too long are away. If that is the relay itself, the first
+   * active player in seat order who is there takes over.
    */
-  function maybeTakeOver() {
-    const s = state.value
-    const id = myId()
-    if (!s || !id || isRelay.value || s.closed || bridge.status !== 'open') return
-    const rank = nextRelays(s, s.sentAt).findIndex((p) => p.id === id)
-    if (rank < 0 || room.quietFor() < AWAY_AFTER_MS + rank * TAKEOVER_STAGGER_MS) return
-    // On our clock the old relay was last heard when its last snapshot arrived, so it
-    // counts as away right away and doesn't hold up votes or turns.
-    becomeRelay(takeOver(shiftClock(s, room.lastStateAt() - s.sentAt), id))
-  }
-
-  /** A relay that was asleep must not count everyone as gone because of its own nap. */
-  function onWake() {
-    if (isRelay.value && state.value) state.value = resume(state.value, now())
+  function tend() {
+    let next = state.value
+    if (!next) return
+    if (!isRelay.value) {
+      const first = activePlayers(next).find((p) => room.isHere(p.id))
+      if (next.closed || !room.gone.has(next.hostId) || !first || first.id !== myId()) return
+      next = takeOver(next, first.id)
+    }
+    for (const member of room.members()) {
+      const hello = helloFrom(member)
+      if (hello) next = reduce(next, hello)
+    }
+    // Who was away stays so until they are back, also when the wait starts over.
+    commit(markAway(next, (p) => !room.isHere(p.id) && (isAway(p) || room.gone.has(p.id))))
   }
 
   // ---- every player ----
 
-  function send(msg: ClientMessage, opts: { volatile?: boolean } = {}) {
+  function send(msg: ClientMessage) {
     if (isRelay.value) dispatch(msg)
-    else bridge.publish(topic, msg, { echo: false, ...opts })
+    else room.send(msg)
   }
 
-  /** Heartbeat-like: dropped while offline, since one is sent on reconnect anyway. */
-  function hello() {
-    if (identity.value)
-      send(
-        { type: 'hello', from: identity.value.playerId, name: identity.value.name },
-        { volatile: true },
-      )
-  }
-
-  /** The relay sends snapshots, players say hello. */
-  function greet() {
-    if (isRelay.value) broadcast()
-    else hello()
-  }
-
-  /**
-   * The bridge has no history and drops messages sent before the relay subscribed: until
-   * a snapshot lists us, say hello again, if the rules would let us in at all. At most once
-   * per heartbeat for the same version: the relay answers every hello, so answering each
-   * answer would be an endless loop.
-   */
-  function maybeHello(next: GameState) {
-    const id = myId()
-    if (!identity.value || !id || me.value) return
-    const letsUsIn = can(next, { type: 'hello', from: id, name: identity.value.name })
-    const fresh = next.version !== lastHello.version || now() - lastHello.at >= HEARTBEAT_MS
-    if (!letsUsIn || !fresh) return
-    lastHello = { version: next.version, at: now() }
-    hello()
-  }
-
-  function beat() {
-    maybeTakeOver()
-    const id = myId()
-    if (!id) return
-    // An offline relay keeps its clock still: time passing would decide votes nobody saw.
-    if (isRelay.value && bridge.status !== 'open') return
-    send({ type: 'ping', from: id }, { volatile: true })
-    broadcast()
+  /** This tab in the bridge's room: our seat or, without a name yet, the one we would get. */
+  let memberId: string
+  function enter() {
+    memberId = myId() ?? randomId()
+    room.join({ id: memberId, info: identity.value && { name: identity.value.name } })
   }
 
   let disposed = false
@@ -255,11 +159,6 @@ export function useRoom(code: string, deps: RoomDeps) {
     if (id) deps.seats?.release(id)
   })
 
-  function goOnline() {
-    room.start()
-    greet()
-  }
-
   const storedSeat = myId()
   if (deps.seats && storedSeat) {
     void deps.seats.claim(storedSeat).then((mine) => {
@@ -267,14 +166,13 @@ export function useRoom(code: string, deps: RoomDeps) {
       if (!mine) {
         // A duplicated tab: the copied seat belongs to the original. Start over instead.
         storage.removeItem(identityKey)
-        storage.removeItem(stateKey)
         identity.value = null
         state.value = null
       }
-      goOnline()
+      enter()
     })
   } else {
-    goOnline()
+    enter()
   }
 
   /** Sends a message from this player; does nothing before joining. */
@@ -297,22 +195,28 @@ export function useRoom(code: string, deps: RoomDeps) {
     hostAlive: room.hostAlive,
     /** The relay changed a moment ago (handoff or takeover). */
     relayChanged: room.relayChanged,
+    /** Closed by the last player, or none of them is there any more. */
+    closed: room.closed,
     connection: room.connection,
 
     join(name: string) {
       if (identity.value) return
-      identity.value = joinRoom(code, name, storage)
-      void deps.seats?.claim(identity.value.playerId)
-      hello()
+      identity.value = { playerId: memberId, name: name.trim() }
+      writeJson(storage, identityKey, identity.value)
+      void deps.seats?.claim(memberId)
+      room.setInfo({ name: identity.value.name })
     },
     /** The relay hands the room on, or closes it if nobody is around (the reducer's 'leave'). */
     leave() {
+      // Without a name first, or the relay would take us for a new player until we are gone.
+      room.setInfo(null)
       act('leave', {})
       const id = myId()
       if (id) deps.seats?.release(id)
       storage.removeItem(identityKey)
       storage.removeItem(stateKey)
       identity.value = null
+      enter()
     },
 
     // Every player has the same controls; the reducer decides what is allowed.

@@ -59,7 +59,7 @@ describe('TurnPanel', () => {
     const wrapper = mount(TurnPanel, { props: { state: away, meId: 'p2' } })
     await wrapper.find('button.skip').trigger('click')
     expect(wrapper.text()).toContain('Yes, skip')
-    const back = { ...away, players: away.players.map((p) => ({ ...p, lastSeen: away.sentAt })) }
+    const back = { ...away, players: away.players.map((p) => ({ ...p, away: undefined })) }
     await wrapper.setProps({ state: back })
     await wrapper.setProps({ state: away })
     expect(wrapper.text()).not.toContain('Yes, skip')

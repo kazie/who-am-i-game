@@ -1,16 +1,11 @@
-import { AWAY_AFTER_MS, reduce } from './game/reducer'
+import { reduce } from './game/reducer'
 import { seededRandom } from './game/random'
 import { bigCatsEntries } from './example/entries'
 import type { GameState, Player } from './game/protocol'
 
-const T0 = 1_700_000_000_000
-/** Long enough ago to count as away. */
-const AWAY = AWAY_AFTER_MS + 30_000
-
 const player = (id: string, name: string, extra: Partial<Player> = {}): Player => ({
   id,
   name,
-  lastSeen: T0,
   spectator: false,
   solved: false,
   ...extra,
@@ -40,7 +35,6 @@ export const lobbyState: GameState = {
   roundScores: {},
   finishVotes: [],
   version: 3,
-  sentAt: T0,
 }
 
 export const writingState: GameState = {
@@ -49,7 +43,7 @@ export const writingState: GameState = {
   players: [
     player('p1', 'Alice', { entry: entries.lion }),
     player('p2', 'Bob'),
-    player('p3', 'Chen', { entry: entries.serval, lastSeen: T0 - AWAY }),
+    player('p3', 'Chen', { entry: entries.serval, away: true }),
   ],
   version: 6,
 }
@@ -61,7 +55,7 @@ export const playingState: GameState = {
     player('p1', 'Alice', { entry: entries.lion }),
     player('p2', 'Bob', { entry: entries.tiger, solved: true }),
     player('p3', 'Chen', { entry: entries.serval }),
-    player('p4', 'Dana', { entry: entries.caracal, lastSeen: T0 - AWAY }),
+    player('p4', 'Dana', { entry: entries.caracal, away: true }),
     player('p5', 'Eve', { spectator: true }),
   ],
   // p1 guesses Bob's, p2 guesses Chen's, ...
@@ -116,7 +110,7 @@ export const crowdedPackLobbyState: GameState = {
 export const packPlayingState: GameState = reduce(
   packLobbyState,
   { type: 'deal', from: 'p1' },
-  { now: T0, rng: seededRandom(7) },
+  { rng: seededRandom(7) },
 )
 
 /** Where stories and tests pretend the game is hosted, and the lobby room's join link. */

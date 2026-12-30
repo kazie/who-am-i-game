@@ -25,12 +25,12 @@ describe('PlayerList', () => {
   })
 
   it('drops a pending question once that player can no longer be removed', async () => {
-    const away = { ...writingState, sentAt: writingState.sentAt + 1 }
+    const away = writingState
     const wrapper = mount(PlayerList, { props: { state: away, meId: 'p2' } })
     await wrapper.find('button[aria-label="Remove Chen"]').trigger('click')
     expect(wrapper.text()).toContain('Remove Chen?')
     // Chen comes back, then goes away again: no question pops up by itself.
-    const back = { ...away, players: away.players.map((p) => ({ ...p, lastSeen: away.sentAt })) }
+    const back = { ...away, players: away.players.map((p) => ({ ...p, away: undefined })) }
     await wrapper.setProps({ state: back })
     await wrapper.setProps({ state: away })
     expect(wrapper.text()).not.toContain('Remove Chen?')
