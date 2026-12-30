@@ -117,7 +117,7 @@ export function useRoom(code: string, deps: RoomDeps) {
     let next = state.value
     if (!next) return
     if (!isRelay.value) {
-      if (next.closed || !room.gone.has(next.hostId)) return
+      if (next.closed || !room.gone.value.has(next.hostId)) return
       const first = nextRelay(next, (p) => room.isHere(p.id))
       if (!first || first.id !== myId()) return
       next = takeOver(next, first.id)
@@ -127,7 +127,7 @@ export function useRoom(code: string, deps: RoomDeps) {
       if (hello) next = reduce(next, hello)
     }
     // Who was away stays so until they are back, also when the wait starts over.
-    commit(markAway(next, (p) => !room.isHere(p.id) && (isAway(p) || room.gone.has(p.id))))
+    commit(markAway(next, (p) => !room.isHere(p.id) && (isAway(p) || room.gone.value.has(p.id))))
   }
 
   // ---- every player ----
