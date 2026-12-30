@@ -4,7 +4,7 @@ import { mount } from '@vue/test-utils'
 import { MemoryHub } from '@kazie/event-bridge-client/memory'
 import RoomScreen from '../components/RoomScreen.vue'
 import { withRouter } from '../testRouter'
-import { AWAY_AFTER_MS, WAKE_UP_MS } from './followRoom'
+import { AWAY_AFTER_MS } from './followRoom'
 import { roomTopic } from './protocol'
 import type { GameState } from './protocol'
 import { identityOf, isAway, winners } from './reducer'
@@ -543,21 +543,16 @@ describe('useRoom over the in-memory bridge', () => {
   })
 
   describe('when a tab wakes up', () => {
-    /** The device's clock went on, but no timer ran and nothing arrived. */
-    const sleep = (ms: number) => {
-      const now = Date.now() + ms
-      vi.spyOn(Date, 'now').mockReturnValue(now)
-    }
-    afterEach(() => void vi.restoreAllMocks())
-
     it('it first hears who came back meanwhile', async () => {
       const { bob, tabs } = await threePlayers()
       tabs.host.scope.stop()
       await wait(1000)
-      sleep(10 * AWAY_AFTER_MS)
-      await wait() // the timer is overdue, and goes off before anything arrives
+      hub.sleep(tabs.bob.bridge)
+      await wait() // its timers run before anything arrives
       expect(bob.isRelay.value).toBe(false)
       open('ABCDE', tabs.host.storage)
+      await flush()
+      hub.wake(tabs.bob.bridge)
       await wait()
       expect(bob.isRelay.value).toBe(false)
       expect(awayNames(bob)).toEqual([])
@@ -567,11 +562,29 @@ describe('useRoom over the in-memory bridge', () => {
       const { bob, tabs } = await threePlayers()
       tabs.host.scope.stop()
       await wait(1000)
-      sleep(10 * AWAY_AFTER_MS)
+      hub.sleep(tabs.bob.bridge)
       await wait()
-      await wait(WAKE_UP_MS)
+      hub.wake(tabs.bob.bridge)
+      expect(bob.isRelay.value).toBe(false)
+      await wait()
       expect(bob.isRelay.value).toBe(true)
     })
+  })
+
+  it('a state that the bridge refused arrives with the next change', async () => {
+    const { host, bob } = await threePlayers()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    hub.isFull = true
+    host.startWriting()
+    await flush()
+    expect(bob.state.value?.phase).toBe('lobby')
+    expect(warn).toHaveBeenCalledTimes(1) // it doesn't keep trying
+    warn.mockRestore()
+    hub.isFull = false
+    open('ABCDE').room.join('Dana')
+    await flush()
+    expect(bob.state.value?.phase).toBe('writing')
+    expect(names(bob)).toEqual(['Hana', 'Bob', 'Chen', 'Dana'])
   })
 
   describe('when the bridge restarts', () => {
