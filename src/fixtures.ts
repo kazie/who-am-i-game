@@ -110,7 +110,7 @@ export const crowdedPackLobbyState: GameState = {
 export const packPlayingState: GameState = reduce(
   packLobbyState,
   { type: 'deal', from: 'p1' },
-  { rng: seededRandom(7) },
+  seededRandom(7),
 )
 
 /** Where stories and tests pretend the game is hosted, and the lobby room's join link. */

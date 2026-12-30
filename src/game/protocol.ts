@@ -75,8 +75,7 @@ export interface GameState {
   /** playerId -> points won this round: N-1 for the first correct guess, then N-2, … */
   roundScores: Record<string, number>
   /**
-   * playerId -> turns finished this round. Optional: a snapshot from an older relay, or a
-   * saved state from before it existed, simply has no counts.
+   * playerId -> turns finished this round. Absent until the first deal.
    */
   turnsTaken?: Record<string, number>
   /**
@@ -263,11 +262,10 @@ export function isGameState(s: unknown): s is GameState {
  */
 export function acceptSnapshot(
   current: GameState | null,
-  data: unknown,
+  next: unknown,
   code: string,
 ): GameState | undefined {
-  if (!isGameState(data) || data.code !== code) return undefined
-  const next = data
+  if (!isGameState(next) || next.code !== code) return undefined
   // A relay is always one of the players.
   if (!next.players.some((p) => p.id === next.hostId)) return undefined
   if (!current || next.version > current.version) return next

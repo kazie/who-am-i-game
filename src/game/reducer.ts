@@ -97,11 +97,11 @@ export const isHost = (s: GameState, id: string | undefined) => id !== undefined
 export const isAway = (p: Player) => p.away === true
 
 /**
- * Who the relay hands the room to when it leaves: the first active player in seat order who
- * is around. Spectators never relay.
+ * Who relays the room after the current relay, when it leaves or is gone: the first active
+ * player in seat order who is around. Spectators never relay.
  */
-export const nextRelay = (s: GameState) =>
-  activePlayers(s).find((p) => !isHost(s, p.id) && !isAway(p))
+export const nextRelay = (s: GameState, around = (p: Player) => !isAway(p)) =>
+  activePlayers(s).find((p) => !isHost(s, p.id) && around(p))
 
 /**
  * This tab starts relaying the room, because the relay is gone. Not a message: it
@@ -120,9 +120,7 @@ export const takeOver = (s: GameState, id: string): GameState => ({
  */
 export function markAway(s: GameState, away: (p: Player) => boolean): GameState {
   if (isTerminal(s) || s.players.every((p) => isAway(p) === away(p))) return s
-  const players = s.players.map(({ away: _away, ...p }): Player =>
-    away(p) ? { ...p, away: true } : p,
-  )
+  const players = s.players.map((p) => ({ ...p, away: away(p) || undefined }))
   return { ...settle({ ...s, players }), version: s.version + 1 }
 }
 
@@ -291,17 +289,12 @@ function removePlayer(s: GameState, id: string, kicked: boolean): GameState {
   return settle(next)
 }
 
-export interface ReduceDeps {
-  /** Only `deal` uses it, to shuffle. */
-  rng?: () => number
-}
-
 /**
  * All game rules, run by the relay tab. Returns the same object when nothing changed,
- * so callers can skip broadcasting.
+ * so callers can skip setting the room's state. Only `deal` uses `rng`, to shuffle.
  */
-export function reduce(s: GameState, a: ClientMessage, deps: ReduceDeps = {}): GameState {
-  const next = apply(s, a, deps)
+export function reduce(s: GameState, a: ClientMessage, rng?: () => number): GameState {
+  const next = apply(s, a, rng)
   return next === s ? s : { ...next, version: s.version + 1 }
 }
 
@@ -320,14 +313,17 @@ function award(s: GameState, playerId: string): GameState {
   }
 }
 
-/** Resolves a guess, end-vote or finish-vote whose outcome is now certain. */
+/**
+ * Resolves a guess, end-vote or finish-vote whose outcome is now certain. After a guess it
+ * looks again: whoever went away may have decided the end-vote too.
+ */
 function settle(s: GameState): GameState {
   if (s.phase === 'finished')
     return s.finishVotes.length > 0 && finishTally(s).reached ? { ...s, phase: 'over' } : s
   if (s.phase !== 'playing') return s
   const t = tally(s)
-  if (t?.correct) return finishTurn(award(s, s.guess!.playerId))
-  if (t?.wrong) return finishTurn(s)
+  if (t?.correct) return settle(finishTurn(award(s, s.guess!.playerId)))
+  if (t?.wrong) return settle(finishTurn(s))
   return s.endVotes.length > 0 && endTally(s).reached ? finish(s) : s
 }
 
@@ -337,7 +333,7 @@ function settle(s: GameState): GameState {
  */
 export const can = (s: GameState, a: ClientMessage) => apply(s, a) !== s
 
-function apply(s: GameState, a: ClientMessage, { rng = Math.random }: ReduceDeps = {}): GameState {
+function apply(s: GameState, a: ClientMessage, rng = Math.random): GameState {
   if (isTerminal(s)) return s
   const known = playerById(s, a.from)
   const player = known && !known.spectator ? known : undefined

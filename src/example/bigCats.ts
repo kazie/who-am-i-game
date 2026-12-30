@@ -50,7 +50,7 @@ class Script {
   }
 
   do(...actions: ClientMessage[]) {
-    for (const a of actions) this.state = reduce(this.state, a, { rng: this.rng })
+    for (const a of actions) this.state = reduce(this.state, a, this.rng)
     return this
   }
 

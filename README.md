@@ -162,13 +162,14 @@ page connect to a `wss://` bridge. Build with `VITE_BRIDGE_URL=wss://your-bridge
   haven't typed a name, are members without one.
 - A player whose connection has been gone for 60 s (`AWAY_AFTER_MS` in `src/game/followRoom.ts`)
   shows as _away_. The relay notes that in the state, so that everyone counts votes the same. The
-  bridge itself needs 5 s to notice a closed tab, and over a minute for a phone that vanished.
-  When the bridge restarts, everyone is missing for a few seconds, so the wait only runs while
-  connected, and starts over after a reconnect. Anyone can remove a player who is watching,
-  or who went away before the cards were dealt; the host (the relay) can remove anyone. Removed
-  players stay out unless they join again as a new player. A player removed, or leaving, while the
-  cards are out leaves the card they wrote behind (`departed` in the state) until the next round,
-  so nobody loses the card they are guessing.
+  bridge itself needs 5 s to notice a closed tab, and over a minute for a phone that vanished. When
+  the bridge restarts, everyone is missing for a few seconds, so the wait only runs while connected,
+  and starts over after a reconnect. A tab that slept through the end of a wait first gets 25 s to
+  hear what it missed. Anyone can remove a player who is watching, or who went away before the cards
+  were dealt; the host (the relay) can remove anyone. Removed players stay out unless they join
+  again as a new player. A player removed, or leaving, while the cards are out leaves the card they
+  wrote behind (`departed` in the state) until the next round, so nobody loses the card they are
+  guessing.
 - **The relay moves on when its tab does.** If the relay player leaves, their tab hands the
   room to the next player who is around (in seat order; spectators never relay). If the relay's
   connection is gone for those 60 s instead (crashed, closed, laptop asleep), the first active
@@ -178,7 +179,8 @@ page connect to a `wss://` bridge. Build with `VITE_BRIDGE_URL=wss://your-bridge
   late sees the newer state and steps down instead of rolling the room back.
 - **A room without any of its players is closed.** The last one to leave marks it as closed. If
   they all just disappear, newcomers and screens see it as closed after the same 60 s, until one
-  of the players comes back. The bridge forgets the state two days after its last change.
+  of the players comes back. A finished game stays open, with its standings. The bridge forgets
+  the state two days after its last change.
 - Seats live in `sessionStorage`. Reloading a tab keeps your seat, and a reloaded relay
   tab resumes the room, if it is still the relay. The relay also keeps a copy of the state there,
   for when the bridge has lost it. The app reminds whoever relays to keep their tab open.

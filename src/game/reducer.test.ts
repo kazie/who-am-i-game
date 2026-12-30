@@ -27,7 +27,7 @@ import {
 const rng = () => 0
 const room = () => createRoom({ code: 'ABCDE', theme: ' Animals ', hostId: 'h', hostName: 'Host' })
 const run = (s: GameState, ...actions: ClientMessage[]) =>
-  actions.reduce((acc, a) => reduce(acc, a, { rng }), s)
+  actions.reduce((acc, a) => reduce(acc, a, rng), s)
 /** Exactly these players are away. */
 const away = (s: GameState, ...ids: string[]) => markAway(s, (p) => ids.includes(p.id))
 const withBob = () => run(room(), { type: 'hello', from: 'b', name: 'Bob' })
@@ -45,6 +45,22 @@ function playing(): GameState {
     { type: 'deal', from: 'c' },
   )
 }
+
+/** The same with a fourth, d. */
+const four = () =>
+  run(
+    room(),
+    { type: 'hello', from: 'b', name: 'Bob' },
+    { type: 'hello', from: 'c', name: 'Chen' },
+    { type: 'hello', from: 'd', name: 'Dana' },
+    { type: 'startWriting', from: 'h' },
+    ...['h', 'b', 'c', 'd'].map((id): ClientMessage => ({
+      type: 'submit',
+      from: id,
+      entry: { label: id },
+    })),
+    { type: 'deal', from: 'h' },
+  )
 
 describe('lobby and writing', () => {
   it('creates a lobby with the creator as first player', () => {
@@ -395,7 +411,7 @@ describe('theme packs', () => {
 
   it('deals different pack cards straight from the lobby, never your own', () => {
     for (let seed = 1; seed < 20; seed++) {
-      const s = reduce(packRoom(), { type: 'deal', from: 'c' }, { rng: seededRandom(seed) })
+      const s = reduce(packRoom(), { type: 'deal', from: 'c' }, seededRandom(seed))
       expect(s.phase).toBe('playing')
       const dealt = s.players.map((p) => p.entry!.label)
       expect(new Set(dealt).size).toBe(3)
@@ -488,6 +504,25 @@ describe('shared controls', () => {
     const s = run(playing(), { type: 'endVote', from: 'h', end: true })
     expect(away(s, 'b').phase).toBe('playing')
     expect(away(s, 'b', 'c').phase).toBe('finished')
+  })
+
+  it('who is away can stay so while someone else goes away', () => {
+    const s = markAway(away(playing(), 'b'), (p) => isAway(p) || p.id === 'c')
+    expect(s.players.filter(isAway).map((p) => p.id)).toEqual(['b', 'c'])
+  })
+
+  it('someone going away can decide the open guess and the end of the round at once', () => {
+    const open = run(
+      four(),
+      { type: 'endVote', from: 'h', end: true },
+      { type: 'endVote', from: 'b', end: true },
+      { type: 'guess', from: 'h' },
+      { type: 'vote', from: 'b', correct: false },
+    )
+    expect(open.phase).toBe('playing')
+    const s = away(open, 'd')
+    expect(turnsOf(s, 'h')).toBe(1) // the guess was wrong
+    expect(s.phase).toBe('finished')
   })
 
   it('anyone can remove players who went away before the deal; the host anyone', () => {
@@ -759,9 +794,9 @@ describe('isClientMessage', () => {
     expect(
       bad({ departed: { b: { name: 'Bob', entry: { label: 'D', sourceUrl: 'javascript:x' } } } }),
     ).toBe(false)
-    // Snapshots from before turns were counted have no turnsTaken at all.
-    const { turnsTaken: _turns, ...older } = good
-    expect(isGameState(older)).toBe(true)
+    // Before the first deal there is no turnsTaken at all.
+    const { turnsTaken: _turns, ...undealt } = good
+    expect(isGameState(undealt)).toBe(true)
   })
 
   it('only accepts http(s) links in entries', () => {
@@ -788,20 +823,6 @@ describe('points and rounds', () => {
     while (s.phase === 'playing') s = solveTurn(s)
     return s
   }
-  const four = () =>
-    run(
-      room(),
-      { type: 'hello', from: 'b', name: 'Bob' },
-      { type: 'hello', from: 'c', name: 'Chen' },
-      { type: 'hello', from: 'd', name: 'Dana' },
-      { type: 'startWriting', from: 'h' },
-      ...['h', 'b', 'c', 'd'].map((id): ClientMessage => ({
-        type: 'submit',
-        from: id,
-        entry: { label: id },
-      })),
-      { type: 'deal', from: 'h' },
-    )
 
   it('starts at round 1 with no points', () => {
     expect(room()).toMatchObject({ round: 1, scores: {}, roundScores: {}, finishVotes: [] })

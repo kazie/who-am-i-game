@@ -4,12 +4,20 @@ import { mount } from '@vue/test-utils'
 import { MemoryHub } from '@kazie/event-bridge-client/memory'
 import RoomScreen from '../components/RoomScreen.vue'
 import { withRouter } from '../testRouter'
-import { AWAY_AFTER_MS } from './followRoom'
+import { AWAY_AFTER_MS, WAKE_UP_MS } from './followRoom'
 import { roomTopic } from './protocol'
 import type { GameState } from './protocol'
 import { identityOf, isAway, winners } from './reducer'
-import { memoryStorage } from './storage'
-import { hostRoom, joinRoom, storageKeys, useRoom, type Room, type RoomDeps } from './useRoom'
+import { memoryStorage, readJson } from './storage'
+import {
+  hostRoom,
+  joinRoom,
+  storageKeys,
+  useRoom,
+  type Identity,
+  type Room,
+  type RoomDeps,
+} from './useRoom'
 import { useScreen } from './useScreen'
 
 const flush = async () => {
@@ -21,10 +29,10 @@ describe('useRoom over the in-memory bridge', () => {
   let hub: MemoryHub
   const scopes: ReturnType<typeof effectScope>[] = []
 
-  function inScope<T>(fn: () => T): T {
+  function openScreen() {
     const scope = effectScope()
     scopes.push(scope)
-    return scope.run(fn)!
+    return scope.run(() => useScreen('ABCDE', { bridge: hub.createClient() }))!
   }
 
   function open(
@@ -176,7 +184,7 @@ describe('useRoom over the in-memory bridge', () => {
     scopes[0]!.stop()
     hub = new MemoryHub() // crashed, without its state file
     const host = open('ABCDE', hostStorage).room
-    const screen = inScope(() => useScreen('ABCDE', { bridge: hub.createClient() }))
+    const screen = openScreen()
     await flush()
     expect(names(host)).toEqual(['Hana', 'Bob', 'Chen'])
     expect(screen.state.value).toEqual(bob.state.value)
@@ -244,7 +252,7 @@ describe('useRoom over the in-memory bridge', () => {
     dana.join('Dana')
     await flush()
     expect(dana.me.value?.id).toBe(id)
-    expect(JSON.parse(storage.getItem(storageKeys.identity('ABCDE'))!).playerId).toBe(id)
+    expect(readJson<Identity>(storage, storageKeys.identity('ABCDE'))?.playerId).toBe(id)
     expect(names(host)).toContain('Dana')
   })
 
@@ -312,7 +320,7 @@ describe('useRoom over the in-memory bridge', () => {
     const hostStorage = memoryStorage()
     hostRoom({ code: 'ABCDE', theme: 'Animals', name: 'Hana' }, { storage: hostStorage })
     const host = open('ABCDE', hostStorage).room
-    const screen = inScope(() => useScreen('ABCDE', { bridge: hub.createClient() }))
+    const screen = openScreen()
     await flush()
     host.leave()
     await flush()
@@ -321,7 +329,7 @@ describe('useRoom over the in-memory bridge', () => {
 
   it('a room without any of its players is closed, until one comes back', async () => {
     const { tabs, hostStorage } = await threePlayers()
-    const screen = inScope(() => useScreen('ABCDE', { bridge: hub.createClient() }))
+    const screen = openScreen()
     const storage = memoryStorage()
     joinRoom('ABCDE', 'Late', storage)
     await flush()
@@ -344,7 +352,7 @@ describe('useRoom over the in-memory bridge', () => {
     const hostStorage = memoryStorage()
     hostRoom({ code: 'ABCDE', theme: 'Animals', name: 'Hana' }, { storage: hostStorage })
     const host = open('ABCDE', hostStorage).room
-    const screen = inScope(() => useScreen('ABCDE', { bridge: hub.createClient() }))
+    const screen = openScreen()
     await flush()
     hub.stop()
     host.leave()
@@ -377,7 +385,7 @@ describe('useRoom over the in-memory bridge', () => {
 
   it('a presentation screen follows the room without becoming a player', async () => {
     const { host, bob } = await threePlayers()
-    const screen = inScope(() => useScreen('ABCDE', { bridge: hub.createClient() }))
+    const screen = openScreen()
     await flush()
     expect(screen.state.value?.players.map((p) => p.name)).toEqual(['Hana', 'Bob', 'Chen'])
     expect(names(host)).toEqual(['Hana', 'Bob', 'Chen'])
@@ -434,6 +442,18 @@ describe('useRoom over the in-memory bridge', () => {
     const wrapper = mount(RoomScreen, { ...withRouter(), props: { room: late } })
     expect(wrapper.text()).toContain('This game is over')
     expect(wrapper.text()).toContain('Hana')
+  })
+
+  it('a finished game keeps its standings after everyone has left', async () => {
+    const { host, tabs } = await threePlayers()
+    ;(await stranger()).setState({ ...host.state.value!, phase: 'over', version: 99 })
+    const screen = openScreen()
+    await flush()
+    for (const tab of Object.values(tabs)) tab.scope.stop()
+    await wait()
+    expect(screen.state.value?.phase).toBe('over')
+    expect(screen.closed.value).toBe(false)
+    expect(screen.hostAlive.value).toBe(true) // nobody has to take over any more
   })
 
   it('picks up a connection that opened during the seat check', async () => {
@@ -522,10 +542,42 @@ describe('useRoom over the in-memory bridge', () => {
     expect(room.state).toEqual(host.state.value)
   })
 
+  describe('when a tab wakes up', () => {
+    /** The device's clock went on, but no timer ran and nothing arrived. */
+    const sleep = (ms: number) => {
+      const now = Date.now() + ms
+      vi.spyOn(Date, 'now').mockReturnValue(now)
+    }
+    afterEach(() => void vi.restoreAllMocks())
+
+    it('it first hears who came back meanwhile', async () => {
+      const { bob, tabs } = await threePlayers()
+      tabs.host.scope.stop()
+      await wait(1000)
+      sleep(10 * AWAY_AFTER_MS)
+      await wait() // the timer is overdue, and goes off before anything arrives
+      expect(bob.isRelay.value).toBe(false)
+      open('ABCDE', tabs.host.storage)
+      await wait()
+      expect(bob.isRelay.value).toBe(false)
+      expect(awayNames(bob)).toEqual([])
+    })
+
+    it('it still takes over from a host who stays away', async () => {
+      const { bob, tabs } = await threePlayers()
+      tabs.host.scope.stop()
+      await wait(1000)
+      sleep(10 * AWAY_AFTER_MS)
+      await wait()
+      await wait(WAKE_UP_MS)
+      expect(bob.isRelay.value).toBe(true)
+    })
+  })
+
   describe('when the bridge restarts', () => {
     it('nobody becomes host or counts as away because the others come back later', async () => {
       const { host, bob, tabs } = await threePlayers()
-      const screen = inScope(() => useScreen('ABCDE', { bridge: hub.createClient() }))
+      const screen = openScreen()
       await flush()
       const before = host.state.value
       // Bob is back at once; the others are still reconnecting, to what is the same room.
@@ -586,7 +638,7 @@ describe('useRoom over the in-memory bridge', () => {
 
     it('the next player takes over, and everyone follows', async () => {
       const { bob, chen, tabs } = await threePlayers()
-      const screen = inScope(() => useScreen('ABCDE', { bridge: hub.createClient() }))
+      const screen = openScreen()
       await flush()
       tabs.host.scope.stop() // the creator's laptop dies
       await wait(AWAY_AFTER_MS - 1)

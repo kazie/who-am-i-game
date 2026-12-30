@@ -4,15 +4,7 @@ import { followRoom } from './followRoom'
 import { randomId } from './ids'
 import type { ClientMessage, Entry, GameState } from './protocol'
 import { helloFrom, isClientMessage } from './protocol'
-import {
-  activePlayers,
-  createRoom,
-  isAway,
-  markAway,
-  playerById,
-  reduce,
-  takeOver,
-} from './reducer'
+import { createRoom, isAway, markAway, nextRelay, playerById, reduce, takeOver } from './reducer'
 import type { SeatGuard } from './seats'
 import { readJson, writeJson, type KeyValueStorage } from './storage'
 
@@ -86,7 +78,6 @@ export function useRoom(code: string, deps: RoomDeps) {
     code,
     bridge,
     {
-      isRelay: () => isRelay.value,
       onMessage: (data) => isClientMessage(data) && data.from !== myId() && dispatch(data),
       onChange: tend,
     },
@@ -114,7 +105,7 @@ export function useRoom(code: string, deps: RoomDeps) {
   }
 
   function dispatch(msg: ClientMessage) {
-    if (state.value && isRelay.value) commit(reduce(state.value, msg, { rng }))
+    if (state.value && isRelay.value) commit(reduce(state.value, msg, rng))
   }
 
   /**
@@ -126,8 +117,9 @@ export function useRoom(code: string, deps: RoomDeps) {
     let next = state.value
     if (!next) return
     if (!isRelay.value) {
-      const first = activePlayers(next).find((p) => room.isHere(p.id))
-      if (next.closed || !room.gone.has(next.hostId) || !first || first.id !== myId()) return
+      if (next.closed || !room.gone.has(next.hostId)) return
+      const first = nextRelay(next, (p) => room.isHere(p.id))
+      if (!first || first.id !== myId()) return
       next = takeOver(next, first.id)
     }
     for (const member of room.members()) {

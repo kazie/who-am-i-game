@@ -11,9 +11,14 @@ import { acceptSnapshot, roomTopic } from './protocol'
  */
 export const AWAY_AFTER_MS = 60_000
 
+/**
+ * A tab that wakes up finds its timers overdue, and still believes what it knew before. This
+ * is enough to hear what it missed, or for the bridge client to notice that the connection
+ * died (up to 20 seconds in a hidden tab).
+ */
+export const WAKE_UP_MS = 25_000
+
 export interface FollowHooks {
-  /** The relay owns the state: the room's never replaces it with an older one. */
-  isRelay?: () => boolean
   onMessage?: (data: unknown) => void
   /** The state, the members or who is `gone` changed. Only called while we know all three. */
   onChange?: () => void
@@ -31,6 +36,8 @@ export function followRoom(
   initial: GameState | null = null,
 ) {
   let room: BridgeRoom | undefined
+  /** Who we are in that room. */
+  let memberId: string | undefined
   /**
    * This tab's latest state. The relay's is ahead of the bridge's room until that has sent
    * it back, so everything here reads this one, never `room.state`.
@@ -49,6 +56,18 @@ export function followRoom(
 
   const isHere = (id: string) => room?.members.some((m) => m.id === id) ?? false
 
+  /** `slack`: how late the timer may be before we take it that the tab was asleep. */
+  function waitFor(id: string, ms: number, slack: number) {
+    const due = Date.now() + ms
+    const timer = setTimeout(() => {
+      // Browsers can hold back the timers of a hidden tab by a minute: only sleep takes longer.
+      if (Date.now() - due > slack) return waitFor(id, WAKE_UP_MS, 65_000)
+      gone.add(id)
+      hooks.onChange?.()
+    }, ms)
+    timers.set(id, timer)
+  }
+
   /** Nobody is missing while the room isn't ready, so when it is again the wait starts over. */
   function trackMissing() {
     const players = (room?.ready && state.value?.players) || []
@@ -60,12 +79,7 @@ export function followRoom(
       gone.delete(id)
     }
     for (const id of missing) {
-      if (timers.has(id)) continue
-      const timer = setTimeout(() => {
-        gone.add(id)
-        hooks.onChange?.()
-      }, AWAY_AFTER_MS)
-      timers.set(id, timer)
+      if (!timers.has(id)) waitFor(id, AWAY_AFTER_MS, 5_000)
     }
   }
 
@@ -84,7 +98,7 @@ export function followRoom(
       if (next) {
         state.value = next
         onItsWay = false
-      } else if (state.value && hooks.isRelay?.() && !onItsWay) {
+      } else if (state.value && state.value.hostId === memberId && !onItsWay) {
         // The room is new, the bridge lost its state, or something older or broken took its place.
         setState(state.value)
       }
@@ -96,6 +110,7 @@ export function followRoom(
   /** Joins the room, or leaves it and joins again as someone else. */
   function join(member: { id: string; info: MemberInfo }) {
     room?.leave()
+    memberId = member.id
     room = bridge.join(roomTopic(code), member)
     room.onChange(update)
     room.onMessage((data) => hooks.onMessage?.(data))
@@ -119,11 +134,14 @@ export function followRoom(
     },
   )
 
+  /** Everyone may leave a finished game: nobody has to keep it running, and its standings stay. */
+  const isOver = () => state.value?.phase === 'over'
+
   return {
     state,
     connection,
     gone,
-    hostAlive: computed(() => state.value !== null && !gone.has(state.value.hostId)),
+    hostAlive: computed(() => state.value !== null && (isOver() || !gone.has(state.value.hostId))),
     relayChanged,
     /**
      * The last player closed the room, or all of them are gone: without players nobody relays
@@ -132,7 +150,8 @@ export function followRoom(
     closed: computed(
       () =>
         state.value !== null &&
-        (state.value.closed === true || state.value.players.every((p) => gone.has(p.id))),
+        (state.value.closed === true ||
+          (!isOver() && state.value.players.every((p) => gone.has(p.id)))),
     ),
     isHere,
     members: () => room?.members ?? [],
