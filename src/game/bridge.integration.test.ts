@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * Plays a round over a real event-bridge.
+ * Plays over a real event-bridge.
  * Skipped unless BRIDGE_URL is set, e.g.
  *   BRIDGE_URL=ws://localhost:8080/ws pnpm test bridge.integration
  */
@@ -10,7 +10,7 @@ import { BridgeClient } from '@kazie/event-bridge-client'
 import { randomRoomCode } from './ids'
 import { identityOf } from './reducer'
 import { useScreen } from './useScreen'
-import { memoryStorage } from './storage'
+import { memoryStorage, type KeyValueStorage } from './storage'
 import { hostRoom, useRoom, type Room } from './useRoom'
 
 const url = process.env.BRIDGE_URL
@@ -24,18 +24,24 @@ async function until(what: string, check: () => boolean, ms = 4000) {
 }
 
 describe.skipIf(!url)('real event-bridge', () => {
-  const scope = effectScope()
-  const clients: BridgeClient[] = []
-  afterAll(() => {
-    scope.stop()
-    clients.forEach((c) => c.close())
-  })
+  const closers: (() => void)[] = []
+  afterAll(() => closers.forEach((close) => close()))
 
-  function seat(code: string, storage = memoryStorage()): Room {
+  /** Something in a tab of its own, with its own connection. */
+  function tab<T>(run: (bridge: BridgeClient) => T) {
     const bridge = new BridgeClient(url!)
-    clients.push(bridge)
-    return scope.run(() => useRoom(code, { bridge, storage }))!
+    const scope = effectScope()
+    const close = () => {
+      scope.stop()
+      bridge.close()
+    }
+    closers.push(close)
+    return { room: scope.run(() => run(bridge))!, close }
   }
+  const openRoom = (code: string, storage = memoryStorage()) =>
+    tab((bridge) => useRoom(code, { bridge, storage }))
+  const seat = (code: string, storage?: KeyValueStorage): Room => openRoom(code, storage).room
+  const openScreen = (code: string) => tab((bridge) => useScreen(code, { bridge })).room
 
   it('plays a round, followed by a presentation screen', async () => {
     const code = randomRoomCode()
@@ -46,9 +52,7 @@ describe.skipIf(!url)('real event-bridge', () => {
     const chen = seat(code)
     bob.join('Bob')
     chen.join('Chen')
-    const screenBridge = new BridgeClient(url!)
-    clients.push(screenBridge)
-    const screen = scope.run(() => useScreen(code, { bridge: screenBridge }))!
+    const screen = openScreen(code)
 
     await until(
       'everyone in the lobby',
@@ -99,14 +103,12 @@ describe.skipIf(!url)('real event-bridge', () => {
     const chen = seat(code)
     bob.join('Bob')
     chen.join('Chen')
-    const screenBridge = new BridgeClient(url!)
-    clients.push(screenBridge)
-    const screen = scope.run(() => useScreen(code, { bridge: screenBridge }))!
+    const screen = openScreen(code)
     await until('everyone in the lobby', () =>
       [host, bob, chen].every((r) => r.state.value?.players.length === 3),
     )
 
-    // Seats follow the order the hellos arrived in, which the bridge decides.
+    // Seats follow the order in which they joined, which the bridge decides.
     const nextId = host.state.value!.players[1]!.id
     const next = [bob, chen].find((r) => r.me.value?.id === nextId)!
     const other = next === bob ? chen : bob
@@ -119,5 +121,51 @@ describe.skipIf(!url)('real event-bridge', () => {
       [bob, chen].every((r) => r.state.value?.phase === 'writing'),
     )
     expect(screen.relayChanged.value).toBe(true)
+  })
+
+  it('a newcomer who joins while the relay is reloading gets in, a screen does not', async () => {
+    const code = randomRoomCode()
+    const hostStorage = memoryStorage()
+    hostRoom({ code, theme: 'Animals', name: 'Hana' }, { storage: hostStorage })
+    const host = openRoom(code, hostStorage)
+    const bob = seat(code)
+    bob.join('Bob')
+    await until('Bob', () => bob.me.value !== undefined)
+
+    host.close()
+    const screen = openScreen(code)
+    const chen = seat(code)
+    chen.join('Chen')
+    await until('the state without a relay', () => chen.state.value !== null)
+    expect(chen.me.value).toBeUndefined()
+
+    const again = seat(code, hostStorage)
+    await until('Chen', () => chen.me.value !== undefined && screen.state.value !== null)
+    await until('everyone to agree', () =>
+      [again, bob, chen, screen].every((r) => r.state.value?.version === chen.state.value!.version),
+    )
+    expect(screen.state.value!.players.map((p) => p.name)).toEqual(['Hana', 'Bob', 'Chen'])
+    expect(again.isRelay.value).toBe(true)
+  })
+
+  it('quick messages all count', async () => {
+    const code = randomRoomCode()
+    const hostStorage = memoryStorage()
+    hostRoom({ code, theme: 'Animals', name: 'Hana' }, { storage: hostStorage })
+    const host = seat(code, hostStorage)
+    const bob = seat(code)
+    bob.join('Bob')
+    await until('Bob', () => bob.me.value !== undefined)
+    host.startWriting()
+    host.submit({ label: 'Fox' }) // the bridge hasn't sent the writing phase back yet
+    await until('writing phase', () => bob.state.value?.phase === 'writing')
+    bob.submit({ label: 'Owl' })
+    bob.deal()
+    bob.voteToEnd(true)
+    await until('the deal', () => host.state.value?.phase === 'playing')
+    host.voteToEnd(true)
+    await until('the end of the round', () => bob.state.value?.phase === 'finished')
+    expect(bob.state.value).toEqual(host.state.value)
+    expect(bob.state.value!.players.map((p) => p.entry?.label)).toEqual(['Fox', 'Owl'])
   })
 })

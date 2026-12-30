@@ -2,17 +2,16 @@ import { describe, expect, it } from 'vitest'
 import { seededRandom } from './random'
 import type { ClientMessage, GameState } from './protocol'
 import { packById } from './packs'
-import { acceptSnapshot, isClientMessage, isStateMessage } from './protocol'
+import { acceptSnapshot, helloFrom, isClientMessage, isGameState } from './protocol'
 import {
-  AWAY_AFTER_MS,
   canStartPlaying,
   createRoom,
   endTally,
   identityOf,
   isAway,
-  nextRelays,
+  markAway,
+  nextRelay,
   ordinal,
-  shiftClock,
   takeOver,
   packTooSmall,
   reduce,
@@ -24,13 +23,13 @@ import {
   winners,
 } from './reducer'
 
-const now = 1000
 // rng 0 makes the shuffle h->b, b->c, c->h and gives h the first turn.
-const at = (t: number) => ({ now: t, rng: () => 0 })
-const room = () =>
-  createRoom({ code: 'ABCDE', theme: ' Animals ', hostId: 'h', hostName: 'Host', now })
+const rng = () => 0
+const room = () => createRoom({ code: 'ABCDE', theme: ' Animals ', hostId: 'h', hostName: 'Host' })
 const run = (s: GameState, ...actions: ClientMessage[]) =>
-  actions.reduce((acc, a) => reduce(acc, a, at(now)), s)
+  actions.reduce((acc, a) => reduce(acc, a, rng), s)
+/** Exactly these players are away. */
+const away = (s: GameState, ...ids: string[]) => markAway(s, (p) => ids.includes(p.id))
 const withBob = () => run(room(), { type: 'hello', from: 'b', name: 'Bob' })
 
 /** Three players h, b, c in the playing phase, h's turn. */
@@ -47,6 +46,22 @@ function playing(): GameState {
   )
 }
 
+/** The same with a fourth, d. */
+const four = () =>
+  run(
+    room(),
+    { type: 'hello', from: 'b', name: 'Bob' },
+    { type: 'hello', from: 'c', name: 'Chen' },
+    { type: 'hello', from: 'd', name: 'Dana' },
+    { type: 'startWriting', from: 'h' },
+    ...['h', 'b', 'c', 'd'].map((id): ClientMessage => ({
+      type: 'submit',
+      from: id,
+      entry: { label: id },
+    })),
+    { type: 'deal', from: 'h' },
+  )
+
 describe('lobby and writing', () => {
   it('creates a lobby with the creator as first player', () => {
     const s = room()
@@ -62,15 +77,13 @@ describe('lobby and writing', () => {
 
   it('returns the same object when nothing changes', () => {
     const s = room()
-    expect(reduce(s, { type: 'ping', from: 'nobody' }, at(now))).toBe(s)
-    expect(reduce(s, { type: 'startWriting', from: 'h' }, at(now))).toBe(s) // only one player
-    expect(reduce(s, { type: 'submit', from: 'h', entry: { label: 'x' } }, at(now))).toBe(s) // lobby
+    expect(run(s, { type: 'startWriting', from: 'h' })).toBe(s) // only one player
+    expect(run(s, { type: 'submit', from: 'h', entry: { label: 'x' } })).toBe(s) // lobby
   })
 
-  it('updates lastSeen on repeated hello without duplicating', () => {
-    const s = reduce(withBob(), { type: 'hello', from: 'b', name: 'Bobby' }, at(5000))
-    expect(s.players).toHaveLength(2)
-    expect(s.players[1]).toMatchObject({ name: 'Bob', lastSeen: 5000 })
+  it('ignores the hello of someone who is already a player', () => {
+    const s = withBob()
+    expect(run(s, { type: 'hello', from: 'b', name: 'Bobby' })).toBe(s)
   })
 
   it('lets any player start, but not strangers', () => {
@@ -84,7 +97,7 @@ describe('lobby and writing', () => {
       { type: 'startWriting', from: 'h' },
       { type: 'submit', from: 'b', entry: { label: ' Dog ' } },
     )
-    expect(reduce(s, { type: 'submit', from: 'b', entry: { label: 'Cat' } }, at(now))).toBe(s)
+    expect(run(s, { type: 'submit', from: 'b', entry: { label: 'Cat' } })).toBe(s)
     expect(s.players[1]!.entry).toEqual({ label: 'Dog' })
   })
 
@@ -156,10 +169,8 @@ describe('lobby and writing', () => {
   })
 
   it('a writing round that lost its players can recover with newcomers', () => {
-    const later = now + AWAY_AFTER_MS + 1
     let s = run(withBob(), { type: 'startWriting', from: 'h' })
-    s = reduce(s, { type: 'ping', from: 'h' }, at(later))
-    s = reduce(s, { type: 'kick', from: 'h', playerId: 'b' }, at(later)) // Bob left
+    s = run(away(s, 'b'), { type: 'kick', from: 'h', playerId: 'b' }) // Bob left
     s = run(s, { type: 'hello', from: 'c', name: 'Chen' })
     s = run(
       s,
@@ -182,7 +193,7 @@ describe('turns and guess votes', () => {
     let s = run(playing(), { type: 'guess', from: 'h' }, { type: 'vote', from: 'h', correct: true })
     expect(s.guess?.votes).toEqual({}) // can't vote on your own guess
     s = run(s, { type: 'vote', from: 'b', correct: true })
-    expect(tally(s, now)).toMatchObject({ yes: 1, needed: 2, eligible: 2, correct: false })
+    expect(tally(s)).toMatchObject({ yes: 1, needed: 2, eligible: 2, correct: false })
     s = run(s, { type: 'vote', from: 'c', correct: true })
     expect(s.players[0]!.solved).toBe(true)
     expect(s.guess).toBeUndefined()
@@ -213,29 +224,31 @@ describe('turns and guess votes', () => {
   })
 
   it('away players do not block a vote', () => {
-    let s = playing()
-    s = reduce(s, { type: 'ping', from: 'h' }, at(now + AWAY_AFTER_MS))
-    s = reduce(s, { type: 'ping', from: 'b' }, at(now + AWAY_AFTER_MS))
-    const later = now + AWAY_AFTER_MS + 1
-    s = reduce(s, { type: 'guess', from: 'h' }, at(later))
-    s = reduce(s, { type: 'vote', from: 'b', correct: true }, at(later)) // c is away
+    const s = run(
+      away(playing(), 'c'),
+      { type: 'guess', from: 'h' },
+      { type: 'vote', from: 'b', correct: true },
+    )
     expect(s.players[0]!.solved).toBe(true)
   })
 
   it('a vote is decided once the last missing voter goes away', () => {
-    const later = now + AWAY_AFTER_MS + 1
-    let s = run(playing(), { type: 'guess', from: 'h' }, { type: 'vote', from: 'b', correct: true })
+    const s = run(
+      playing(),
+      { type: 'guess', from: 'h' },
+      { type: 'vote', from: 'b', correct: true },
+    )
     expect(s.guess).toBeDefined() // still waiting for c
-    s = reduce(s, { type: 'ping', from: 'b' }, at(later)) // c never comes back
-    expect(s.players[0]!.solved).toBe(true)
-    expect(s.guess).toBeUndefined()
+    const decided = away(s, 'c')
+    expect(decided.players[0]!.solved).toBe(true)
+    expect(decided.guess).toBeUndefined()
+    expect(decided.version).toBe(s.version + 1)
   })
 
-  it('a ping that only refreshes lastSeen keeps the version', () => {
-    const s = playing()
-    const pinged = reduce(s, { type: 'ping', from: 'b' }, at(now + 5))
-    expect(pinged.players[1]!.lastSeen).toBe(now + 5)
-    expect(pinged.version).toBe(s.version)
+  it('a vote waits again for a voter who comes back', () => {
+    const s = run(away(playing(), 'b'), { type: 'guess', from: 'h' }) // c could decide alone
+    const back = run(away(s), { type: 'vote', from: 'c', correct: true })
+    expect(back.guess?.votes).toEqual({ c: true })
   })
 
   it('the guesser can withdraw and keep asking', () => {
@@ -265,9 +278,7 @@ describe('turns and guess votes', () => {
   it('only the active player passes, unless they are away', () => {
     const s = playing()
     expect(run(s, { type: 'pass', from: 'b' })).toBe(s)
-    const later = now + AWAY_AFTER_MS + 1
-    const away = reduce(s, { type: 'pass', from: 'b' }, at(later))
-    expect(away.turn).toBe('b')
+    expect(run(away(s, 'h'), { type: 'pass', from: 'b' }).turn).toBe('b')
   })
 
   it("the host moves anyone's turn on, even mid-guess; nobody else can", () => {
@@ -287,28 +298,21 @@ describe('turns and guess votes', () => {
 
   it("the host skipping an away player's turn doesn't count it", () => {
     let s = run(playing(), { type: 'pass', from: 'h' }) // b's turn
-    const later = now + AWAY_AFTER_MS + 1
-    s = reduce(s, { type: 'ping', from: 'h' }, at(later))
-    s = reduce(s, { type: 'ping', from: 'c' }, at(later))
-    s = reduce(s, { type: 'pass', from: 'h' }, at(later))
+    s = run(away(s, 'b'), { type: 'pass', from: 'h' })
     expect(s.turn).toBe('c')
     expect(turnsOf(s, 'b')).toBe(0)
   })
 
   it('never hands the turn straight back when everyone else is away', () => {
-    const later = now + AWAY_AFTER_MS + 1
-    const s = reduce(playing(), { type: 'ping', from: 'h' }, at(later)) // b and c are away
-    expect(reduce(s, { type: 'pass', from: 'h' }, at(later)).turn).toBe('b') // the next seat
+    const s = away(playing(), 'b', 'c')
+    expect(run(s, { type: 'pass', from: 'h' }).turn).toBe('b') // the next seat
   })
 
   it('turns pass over players who are away, unless everyone left is away', () => {
-    const later = now + AWAY_AFTER_MS + 1
-    let s = reduce(playing(), { type: 'ping', from: 'h' }, at(later)) // b and c are away
-    s = reduce(s, { type: 'ping', from: 'c' }, at(later)) // only b is away
-    s = reduce(s, { type: 'pass', from: 'h' }, at(later))
+    let s = run(away(playing(), 'b'), { type: 'pass', from: 'h' })
     expect(s.turn).toBe('c')
-    // Everyone is away now, so c's pass falls back to the next in line.
-    s = reduce(s, { type: 'pass', from: 'c' }, at(later + AWAY_AFTER_MS + 1))
+    // Everyone else is away now, so c's pass falls back to the next in line.
+    s = run(away(s, 'h', 'b'), { type: 'pass', from: 'c' })
     expect(s.turn).toBe('h')
   })
 })
@@ -342,7 +346,7 @@ describe('turn counter', () => {
   })
 
   it('a skipped away player did not take a turn', () => {
-    const s = reduce(playing(), { type: 'pass', from: 'b' }, at(now + AWAY_AFTER_MS + 1))
+    const s = run(away(playing(), 'h'), { type: 'pass', from: 'b' })
     expect(s.turn).toBe('b')
     expect(turnsOf(s, 'h')).toBe(0)
   })
@@ -387,7 +391,7 @@ describe('turn counter', () => {
 describe('theme packs', () => {
   const packRoom = (pack = 'big-cats') =>
     run(
-      createRoom({ code: 'ABCDE', theme: 'ignored', hostId: 'h', hostName: 'Host', now, pack }),
+      createRoom({ code: 'ABCDE', theme: 'ignored', hostId: 'h', hostName: 'Host', pack }),
       { type: 'hello', from: 'b', name: 'Bob' },
       { type: 'hello', from: 'c', name: 'Chen' },
     )
@@ -407,7 +411,7 @@ describe('theme packs', () => {
 
   it('deals different pack cards straight from the lobby, never your own', () => {
     for (let seed = 1; seed < 20; seed++) {
-      const s = reduce(packRoom(), { type: 'deal', from: 'c' }, { now, rng: seededRandom(seed) })
+      const s = reduce(packRoom(), { type: 'deal', from: 'c' }, seededRandom(seed))
       expect(s.phase).toBe('playing')
       const dealt = s.players.map((p) => p.entry!.label)
       expect(new Set(dealt).size).toBe(3)
@@ -423,7 +427,6 @@ describe('theme packs', () => {
       theme: '',
       hostId: 'h',
       hostName: 'H',
-      now,
       pack: 'big-cats',
     })
     expect(canStartPlaying(alone)).toBe(false)
@@ -478,14 +481,14 @@ describe('theme packs', () => {
     expect(msg(7)).toBe(false)
     expect(msg('x'.repeat(41))).toBe(false)
     const state = { ...packRoom(), pack: 7 }
-    expect(isStateMessage({ type: 'state', from: 'h', state })).toBe(false)
+    expect(isGameState(state)).toBe(false)
   })
 })
 
 describe('shared controls', () => {
   it('ending early needs a majority vote', () => {
     let s = run(playing(), { type: 'endVote', from: 'h', end: true })
-    expect(endTally(s, now)).toEqual({ votes: 1, needed: 2, reached: false })
+    expect(endTally(s)).toEqual({ votes: 1, needed: 2, reached: false })
     s = run(
       s,
       { type: 'endVote', from: 'h', end: false },
@@ -498,21 +501,38 @@ describe('shared controls', () => {
   })
 
   it('ending early is decided once enough players have gone away', () => {
-    let s = run(playing(), { type: 'endVote', from: 'h', end: true })
-    s = reduce(s, { type: 'ping', from: 'h' }, at(now + AWAY_AFTER_MS))
-    s = reduce(s, { type: 'ping', from: 'h' }, at(now + AWAY_AFTER_MS + 1)) // b and c left
+    const s = run(playing(), { type: 'endVote', from: 'h', end: true })
+    expect(away(s, 'b').phase).toBe('playing')
+    expect(away(s, 'b', 'c').phase).toBe('finished')
+  })
+
+  it('who is away can stay so while someone else goes away', () => {
+    const s = markAway(away(playing(), 'b'), (p) => isAway(p) || p.id === 'c')
+    expect(s.players.filter(isAway).map((p) => p.id)).toEqual(['b', 'c'])
+  })
+
+  it('someone going away can decide the open guess and the end of the round at once', () => {
+    const open = run(
+      four(),
+      { type: 'endVote', from: 'h', end: true },
+      { type: 'endVote', from: 'b', end: true },
+      { type: 'guess', from: 'h' },
+      { type: 'vote', from: 'b', correct: false },
+    )
+    expect(open.phase).toBe('playing')
+    const s = away(open, 'd')
+    expect(turnsOf(s, 'h')).toBe(1) // the guess was wrong
     expect(s.phase).toBe('finished')
   })
 
   it('anyone can remove players who went away before the deal; the host anyone', () => {
     const s = run(withBob(), { type: 'hello', from: 'c', name: 'Chen' })
     expect(run(s, { type: 'kick', from: 'b', playerId: 'c' })).toBe(s) // Chen is here
-    const later = now + AWAY_AFTER_MS + 1
-    const s2 = reduce(s, { type: 'ping', from: 'b' }, at(later))
-    const kicked = reduce(s2, { type: 'kick', from: 'b', playerId: 'c' }, at(later))
+    const s2 = away(s, 'h', 'c')
+    const kicked = run(s2, { type: 'kick', from: 'b', playerId: 'c' })
     expect(kicked.players.map((p) => p.id)).toEqual(['h', 'b'])
     expect(kicked.kicked).toEqual(['c'])
-    expect(reduce(s2, { type: 'kick', from: 'b', playerId: 'h' }, at(later))).toBe(s2) // the relay stays
+    expect(run(s2, { type: 'kick', from: 'b', playerId: 'h' })).toBe(s2) // the relay stays
     // The host needs no reason.
     expect(run(s, { type: 'kick', from: 'h', playerId: 'b' }).players.map((p) => p.id)).toEqual([
       'h',
@@ -535,10 +555,9 @@ describe('shared controls', () => {
 
   it('mid-round, only the host removes a player who is away', () => {
     // Turns pass over them anyway, and a phone that slept a minute must not cost the game.
-    const later = now + AWAY_AFTER_MS + 1
-    const s = reduce(playing(), { type: 'ping', from: 'c' }, at(later)) // b is away
-    expect(reduce(s, { type: 'kick', from: 'c', playerId: 'b' }, at(later))).toBe(s)
-    const byHost = reduce(s, { type: 'kick', from: 'h', playerId: 'b' }, at(later))
+    const s = away(playing(), 'b')
+    expect(run(s, { type: 'kick', from: 'c', playerId: 'b' })).toBe(s)
+    const byHost = run(s, { type: 'kick', from: 'h', playerId: 'b' })
     expect(byHost.players.map((p) => p.id)).toEqual(['h', 'c'])
   })
 
@@ -559,9 +578,7 @@ describe('shared controls', () => {
     )
     s = run(s, { type: 'pass', from: 'h' }, { type: 'pass', from: 'b' })
     expect(s.turn).toBe('c')
-    const later = now + AWAY_AFTER_MS + 1
-    s = reduce(s, { type: 'ping', from: 'c' }, at(later)) // h, b and d are away
-    s = reduce(s, { type: 'leave', from: 'c' }, at(later))
+    s = run(away(s, 'h', 'b', 'd'), { type: 'leave', from: 'c' })
     expect(s.turn).toBe('d') // everyone is away: the next seat, and c never gets it back
     expect(s.players.map((p) => p.id)).toEqual(['h', 'b', 'd'])
   })
@@ -635,14 +652,13 @@ describe('shared controls', () => {
   })
 
   it('keeps removed players out when they say hello again', () => {
-    const later = now + AWAY_AFTER_MS + 1
-    const s = reduce(withBob(), { type: 'kick', from: 'h', playerId: 'b' }, at(later))
+    const s = run(withBob(), { type: 'kick', from: 'h', playerId: 'b' })
     expect(run(s, { type: 'hello', from: 'b', name: 'Bob' })).toBe(s)
     expect(run(s, { type: 'hello', from: 'b2', name: 'Bob' }).players).toHaveLength(2)
   })
 
   it('can() answers what a button would do, without changing anything', () => {
-    const s = { ...withBob(), sentAt: now + AWAY_AFTER_MS + 1 }
+    const s = away(withBob(), 'b')
     expect(can(s, { type: 'kick', from: 'h', playerId: 'b' })).toBe(true)
     expect(can(s, { type: 'kick', from: 'b', playerId: 'h' })).toBe(false) // the relay stays
     expect(can(s, { type: 'startWriting', from: 'b' })).toBe(true)
@@ -652,8 +668,7 @@ describe('shared controls', () => {
 
   it('the relay leaving with nobody around closes the room', () => {
     expect(run(room(), { type: 'leave', from: 'h' }).closed).toBe(true)
-    const bobAway = reduce(withBob(), { type: 'leave', from: 'h' }, at(now + AWAY_AFTER_MS + 1))
-    expect(bobAway.closed).toBe(true)
+    expect(run(away(withBob(), 'b'), { type: 'leave', from: 'h' }).closed).toBe(true)
   })
 
   it('anyone can start a new round with fresh entries', () => {
@@ -673,9 +688,14 @@ describe('shared controls', () => {
     expect(run(s, { type: 'hello', from: 'z', name: 'Zed' })).toBe(s)
   })
 
-  it('marks players away from the relay clock', () => {
-    const s = { ...withBob(), sentAt: now + AWAY_AFTER_MS + 1 }
-    expect(isAway(s.players[1]!, s.sentAt)).toBe(true)
+  it('marks who is away until they are back, and only changes when that does', () => {
+    const s = away(withBob(), 'b')
+    expect(s.players.map(isAway)).toEqual([false, true])
+    expect(s.version).toBe(withBob().version + 1)
+    expect(away(s, 'b')).toBe(s)
+    expect(away(s).players).toEqual(withBob().players)
+    const closed: GameState = { ...withBob(), closed: true }
+    expect(away(closed, 'b')).toBe(closed)
   })
 })
 
@@ -697,12 +717,10 @@ describe('handing the relay on', () => {
   })
 
   it('skips spectators and players who are away, in seat order', () => {
-    let s = run(playing(), { type: 'hello', from: 'z', name: 'Late' }) // a spectator
-    const later = now + AWAY_AFTER_MS + 1
-    s = reduce(s, { type: 'ping', from: 'h' }, at(later))
-    s = reduce(s, { type: 'ping', from: 'c' }, at(later)) // b and z are away
-    expect(nextRelays(s, later).map((p) => p.id)).toEqual(['c'])
-    expect(reduce(s, { type: 'leave', from: 'h' }, at(later)).hostId).toBe('c')
+    const s = run(playing(), { type: 'hello', from: 'z', name: 'Late' }) // a spectator
+    expect(nextRelay(away(s, 'b'))?.id).toBe('c')
+    expect(run(away(s, 'b'), { type: 'leave', from: 'h' }).hostId).toBe('c')
+    expect(nextRelay(away(s, 'b', 'c'))).toBeUndefined()
   })
 
   it('a takeover names the new relay and bumps the version, nothing else', () => {
@@ -710,23 +728,16 @@ describe('handing the relay on', () => {
     expect(takeOver(s, 'c')).toEqual({ ...s, hostId: 'c', version: s.version + 1 })
   })
 
-  it('shifts lastSeen to another clock', () => {
-    const s = shiftClock(playing(), 500)
-    expect(s.players.map((p) => p.lastSeen)).toEqual([now + 500, now + 500, now + 500])
-    expect(shiftClock(s, 0)).toBe(s)
-  })
-
   it('nobody can remove the relay', () => {
-    const s = reduce(withBob(), { type: 'ping', from: 'b' }, at(now + AWAY_AFTER_MS + 1))
+    const s = away(withBob(), 'h')
     expect(run(s, { type: 'kick', from: 'b', playerId: 'h' })).toBe(s)
   })
 })
 
 describe('acceptSnapshot', () => {
   const s = playing()
-  const msg = (state: GameState) => ({ type: 'state', from: state.hostId, state })
   const accepts = (current: GameState | null, next: GameState) =>
-    acceptSnapshot(current, msg(next), 'ABCDE') === next
+    acceptSnapshot(current, next, 'ABCDE') === next
 
   it('takes the first snapshot, and newer ones from any seated relay', () => {
     expect(accepts(null, s)).toBe(true)
@@ -745,7 +756,7 @@ describe('acceptSnapshot', () => {
     const c = { ...s, hostId: 'c' }
     expect(accepts(c, b)).toBe(true)
     expect(accepts(b, c)).toBe(false)
-    expect(accepts(b, { ...b, theme: 'Heartbeat' })).toBe(true) // same relay: a heartbeat
+    expect(accepts(b, { ...b, theme: 'Same' })).toBe(true) // same relay: its own, sent back
   })
 
   it('ignores relays that are not players, and other rooms', () => {
@@ -766,15 +777,16 @@ describe('isClientMessage', () => {
   })
 
   it('rejects snapshots the UI could not render or count', () => {
-    const good = { type: 'state', from: 'h', state: playing() }
-    expect(isStateMessage(good)).toBe(true)
-    const bad = (patch: object) => isStateMessage({ ...good, state: { ...good.state, ...patch } })
+    const good = playing()
+    expect(isGameState(good)).toBe(true)
+    const bad = (patch: object) => isGameState({ ...good, ...patch })
     expect(bad({ guess: { playerId: 'h' } })).toBe(false) // no votes
     expect(bad({ guess: { playerId: 'h', votes: { b: 'yes' } } })).toBe(false)
     expect(bad({ phase: 'party' })).toBe(false)
     expect(bad({ turn: 7 })).toBe(false)
     expect(bad({ endVotes: [1] })).toBe(false)
     expect(bad({ players: [{ id: 'h', name: 'H' }] })).toBe(false)
+    expect(bad({ players: [{ ...good.players[0], away: 'yes' }] })).toBe(false)
     expect(bad({ turnsTaken: { h: 'two' } })).toBe(false)
     // Cards of removed players are rendered too: same checks as any entry.
     expect(bad({ departed: { b: { name: 'Bob', entry: { label: 'Dog' } } } })).toBe(true)
@@ -782,9 +794,9 @@ describe('isClientMessage', () => {
     expect(
       bad({ departed: { b: { name: 'Bob', entry: { label: 'D', sourceUrl: 'javascript:x' } } } }),
     ).toBe(false)
-    // Snapshots from before turns were counted have no turnsTaken at all.
-    const { turnsTaken: _turns, ...older } = good.state
-    expect(isStateMessage({ ...good, state: older })).toBe(true)
+    // Before the first deal there is no turnsTaken at all.
+    const { turnsTaken: _turns, ...undealt } = good
+    expect(isGameState(undealt)).toBe(true)
   })
 
   it('only accepts http(s) links in entries', () => {
@@ -811,20 +823,6 @@ describe('points and rounds', () => {
     while (s.phase === 'playing') s = solveTurn(s)
     return s
   }
-  const four = () =>
-    run(
-      room(),
-      { type: 'hello', from: 'b', name: 'Bob' },
-      { type: 'hello', from: 'c', name: 'Chen' },
-      { type: 'hello', from: 'd', name: 'Dana' },
-      { type: 'startWriting', from: 'h' },
-      ...['h', 'b', 'c', 'd'].map((id): ClientMessage => ({
-        type: 'submit',
-        from: id,
-        entry: { label: id },
-      })),
-      { type: 'deal', from: 'h' },
-    )
 
   it('starts at round 1 with no points', () => {
     expect(room()).toMatchObject({ round: 1, scores: {}, roundScores: {}, finishVotes: [] })
@@ -872,7 +870,7 @@ describe('points and rounds', () => {
   it('a majority vote between rounds finishes the game and names the winner', () => {
     let s = solveAll(playing())
     s = run(s, { type: 'finishVote', from: 'c', finish: true })
-    expect(finishTally(s, now)).toMatchObject({ votes: 1, needed: 2 })
+    expect(finishTally(s)).toMatchObject({ votes: 1, needed: 2 })
     s = run(s, { type: 'finishVote', from: 'b', finish: true })
     expect(s.phase).toBe('over')
     expect(winners(s).map((p) => p.id)).toEqual(['h'])
@@ -891,10 +889,12 @@ describe('points and rounds', () => {
     expect(winners(s).map((p) => p.id)).toEqual(['h', 'b'])
   })
 
-  it('a presentation screen asking for a snapshot changes nothing', () => {
-    const s = playing()
-    expect(run(s, { type: 'watch', from: 'screen-1' })).toBe(s)
-    expect(isClientMessage({ type: 'watch', from: 'screen-1' })).toBe(true)
+  it('only members with a valid name say hello', () => {
+    const hello = (info: unknown) => helloFrom({ id: 'z', info })
+    expect(hello({ name: 'Zed' })).toEqual({ type: 'hello', from: 'z', name: 'Zed' })
+    for (const info of [null, 'Zed', {}, { name: ' ' }, { name: 7 }, { name: 'x'.repeat(31) }])
+      expect(hello(info)).toBeUndefined()
+    expect(helloFrom({ id: 'constructor', info: { name: 'Sneaky' } })).toBeUndefined()
   })
 
   it('refuses ids that would read Object.prototype instead of data', () => {
@@ -903,15 +903,13 @@ describe('points and rounds', () => {
       expect(isClientMessage({ type: 'kick', from: 'h', playerId: id })).toBe(false)
       const s = playing()
       const forged = { ...s, players: [...s.players, { ...s.players[0]!, id }] }
-      expect(isStateMessage({ type: 'state', from: 'h', state: forged })).toBe(false)
+      expect(isGameState(forged)).toBe(false)
     }
     expect(isClientMessage({ type: 'hello', from: 'constructor-ish', name: 'Fine' })).toBe(true)
   })
 
   it('rejects snapshots with malformed points', () => {
-    const good = { type: 'state', from: 'h', state: playing() }
-    const bad = (patch: object) => isStateMessage({ ...good, state: { ...good.state, ...patch } })
-    expect(isStateMessage(good)).toBe(true)
+    const bad = (patch: object) => isGameState({ ...playing(), ...patch })
     expect(bad({ scores: { h: 'lots' } })).toBe(false)
     expect(bad({ round: '2' })).toBe(false)
     expect(bad({ finishVotes: [3] })).toBe(false)

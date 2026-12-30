@@ -17,7 +17,7 @@ function status(p: Player) {
 const rows = computed(() =>
   props.state.players.map((p) => ({
     p,
-    away: isAway(p, props.state.sentAt),
+    away: isAway(p),
     status: status(p),
     removable: can(props.state, { type: 'kick', from: props.meId ?? '', playerId: p.id }),
   })),

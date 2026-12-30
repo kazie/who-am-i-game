@@ -3,7 +3,7 @@ import { computed, nextTick, ref, useTemplateRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { roomLink } from '../game/links'
 import { useMediaQuery } from '../game/useMediaQuery'
-import { beforeDeal, nextRelays, playerById, roundsLabel } from '../game/reducer'
+import { beforeDeal, nextRelay, playerById, roundsLabel } from '../game/reducer'
 import { attentionFor, type Alerts } from '../game/useAlerts'
 import type { Notes } from '../game/useNotes'
 import type { Room } from '../game/useRoom'
@@ -69,7 +69,7 @@ const relayName = computed(
   () => (state.value && playerById(state.value, state.value.hostId)?.name) ?? 'Someone',
 )
 /** Who takes over relaying if this tab leaves. */
-const successor = computed(() => (state.value ? nextRelays(state.value)[0] : undefined))
+const successor = computed(() => (state.value ? nextRelay(state.value) : undefined))
 
 async function copyLink() {
   let result: keyof typeof COPY
@@ -196,7 +196,7 @@ const PHASE_TITLES = {
     <button class="back" @click="leave">Back</button>
   </div>
 
-  <div v-else-if="state.closed" class="panel stack">
+  <div v-else-if="room.closed.value" class="panel stack">
     <h2>This room was closed</h2>
     <p class="muted">{{ relayName }} left, and nobody else was around to keep the room running.</p>
     <button class="back" @click="leave">Back to start</button>

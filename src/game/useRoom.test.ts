@@ -1,21 +1,20 @@
-import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
-import type { Bridge, ConnectionStatus } from '@kazie/event-bridge-client'
 import { MemoryHub } from '@kazie/event-bridge-client/memory'
 import RoomScreen from '../components/RoomScreen.vue'
 import { withRouter } from '../testRouter'
+import { AWAY_AFTER_MS, WAKE_UP_MS } from './followRoom'
 import { roomTopic } from './protocol'
 import type { GameState } from './protocol'
-import { AWAY_AFTER_MS, identityOf, isAway, winners } from './reducer'
-import { memoryStorage } from './storage'
+import { identityOf, isAway, winners } from './reducer'
+import { memoryStorage, readJson } from './storage'
 import {
-  HEARTBEAT_MS,
   hostRoom,
   joinRoom,
   storageKeys,
-  TAKEOVER_STAGGER_MS,
   useRoom,
+  type Identity,
   type Room,
   type RoomDeps,
 } from './useRoom'
@@ -26,19 +25,14 @@ const flush = async () => {
   await nextTick()
 }
 
-/** Only the bridge itself changes its status: this plays a connection that drops or returns. */
-function setStatus(bridge: Bridge, status: ConnectionStatus) {
-  ;(bridge as { status: ConnectionStatus }).status = status
-}
-
 describe('useRoom over the in-memory bridge', () => {
   let hub: MemoryHub
   const scopes: ReturnType<typeof effectScope>[] = []
 
-  function inScope<T>(fn: () => T): T {
+  function openScreen() {
     const scope = effectScope()
     scopes.push(scope)
-    return scope.run(fn)!
+    return scope.run(() => useScreen('ABCDE', { bridge: hub.createClient() }))!
   }
 
   function open(
@@ -53,8 +47,12 @@ describe('useRoom over the in-memory bridge', () => {
     return { room, storage, bridge, scope }
   }
 
-  /** What a client has published so far (it still goes out). */
-  const sent = (spy: MockInstance<Bridge['publish']>) => spy.mock.calls.map((c) => c[1])
+  /** Someone who writes to the room without playing by the rules. */
+  async function stranger() {
+    const room = hub.createClient().join(roomTopic('ABCDE'), { id: 'stranger' })
+    await flush() // until then, its setState leaves alone what is there
+    return room
+  }
 
   /** A seat check that waits until the test answers it. */
   function deferredSeats() {
@@ -75,7 +73,7 @@ describe('useRoom over the in-memory bridge', () => {
 
   beforeEach(() => {
     vi.useFakeTimers({
-      toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'Date'],
+      toFake: ['setTimeout', 'clearTimeout'],
     })
     hub = new MemoryHub()
   })
@@ -96,6 +94,12 @@ describe('useRoom over the in-memory bridge', () => {
   }
 
   const names = (r: Room) => r.state.value?.players.map((p) => p.name)
+  const awayNames = (r: Room) => r.state.value?.players.filter(isAway).map((p) => p.name)
+  /** Long enough for whoever is missing now to count as away. */
+  const wait = async (ms = AWAY_AFTER_MS) => {
+    await vi.advanceTimersByTimeAsync(ms)
+    await flush()
+  }
 
   it('players join and everyone sees the same lobby', async () => {
     const { host, bob, chen } = await threePlayers()
@@ -162,19 +166,28 @@ describe('useRoom over the in-memory bridge', () => {
     expect(bob.state.value?.phase).toBe('writing')
   })
 
-  it('a relay that lost its saved state follows the room as a player, keeping its seat', async () => {
+  it('a relay that lost its own copy of the state gets it from the bridge', async () => {
     const { bob, hostStorage } = await threePlayers()
     scopes[0]!.stop()
     hostStorage.removeItem(storageKeys.state('ABCDE'))
-    const lost = open('ABCDE', hostStorage).room
-    expect(lost.isRelay.value).toBe(false)
-    expect(lost.state.value).toBeNull()
-    // Nobody relays now, so after a while Bob takes over, and Hana is still in the room.
-    vi.advanceTimersByTime(AWAY_AFTER_MS + HEARTBEAT_MS)
+    const host = open('ABCDE', hostStorage).room
+    expect(host.state.value).toBeNull()
     await flush()
-    expect(bob.isRelay.value).toBe(true)
-    expect(lost.me.value?.name).toBe('Hana')
-    expect(lost.isRelay.value).toBe(false)
+    expect(host.isRelay.value).toBe(true)
+    host.startWriting()
+    await flush()
+    expect(bob.state.value?.phase).toBe('writing')
+  })
+
+  it('a relay with its own copy restores a room that the bridge has lost', async () => {
+    const { hostStorage, bob } = await threePlayers()
+    scopes[0]!.stop()
+    hub = new MemoryHub() // crashed, without its state file
+    const host = open('ABCDE', hostStorage).room
+    const screen = openScreen()
+    await flush()
+    expect(names(host)).toEqual(['Hana', 'Bob', 'Chen'])
+    expect(screen.state.value).toEqual(bob.state.value)
   })
 
   it('a removed player stays out after a reload, until they join with a new seat', async () => {
@@ -186,13 +199,12 @@ describe('useRoom over the in-memory bridge', () => {
     expect(names(host)).toContain('Dana')
 
     first.scope.stop() // Dana closes the tab and goes away…
-    vi.advanceTimersByTime(AWAY_AFTER_MS + HEARTBEAT_MS)
-    await flush()
-    host.kick(dana.playerId) // …so anyone may remove her
+    await wait()
+    host.kick(dana.playerId) // …so anyone may remove them
     await flush()
     expect(host.state.value?.kicked).toContain(dana.playerId)
 
-    // She comes back with the same stored seat and says hello again.
+    // Dana comes back with the same stored seat.
     const reloaded = open('ABCDE', storage).room
     await flush()
     expect(names(host)).toEqual(['Hana', 'Bob', 'Chen'])
@@ -206,17 +218,83 @@ describe('useRoom over the in-memory bridge', () => {
     expect(names(host)).toEqual(['Hana', 'Bob', 'Chen', 'Dana'])
   })
 
-  it('says hello again when a snapshot does not list them (first hello was lost)', async () => {
-    const { host } = await threePlayers()
-    const bridge = hub.createClient()
-    const publish = vi.spyOn(bridge, 'publish').mockImplementationOnce(() => false) // lost
-    const storage = memoryStorage()
-    joinRoom('ABCDE', 'Dana', storage)
-    const dana = open('ABCDE', storage, bridge).room
-    expect(publish).toHaveBeenCalledTimes(1)
-    host.startWriting() // a snapshot without Dana reaches her, and she answers it
+  it('a newcomer who joins while the relay is away gets in once it is back', async () => {
+    const { bob, hostStorage } = await threePlayers()
+    scopes[0]!.stop()
+    const dana = open('ABCDE').room
+    dana.join('Dana')
+    await flush()
+    expect(names(dana)).toEqual(['Hana', 'Bob', 'Chen']) // sees the room, isn't in it yet
+    expect(dana.me.value).toBeUndefined()
+    open('ABCDE', hostStorage)
     await flush()
     expect(dana.me.value?.name).toBe('Dana')
+    expect(names(bob)).toEqual(['Hana', 'Bob', 'Chen', 'Dana'])
+  })
+
+  it('a newcomer who joins while the relay is away is let in by the next one', async () => {
+    const { bob } = await threePlayers()
+    scopes[0]!.stop()
+    const dana = open('ABCDE').room
+    dana.join('Dana')
+    await wait()
+    expect(bob.isRelay.value).toBe(true)
+    expect(dana.me.value?.name).toBe('Dana')
+  })
+
+  it('someone without a name is not a player, and becomes one under the same id', async () => {
+    const { host } = await threePlayers()
+    const others = await stranger()
+    const { room: dana, storage } = open('ABCDE')
+    await flush()
+    expect(names(dana)).toEqual(['Hana', 'Bob', 'Chen']) // follows the room already
+    const { id } = others.members.at(-1)!
+    dana.join('Dana')
+    await flush()
+    expect(dana.me.value?.id).toBe(id)
+    expect(readJson<Identity>(storage, storageKeys.identity('ABCDE'))?.playerId).toBe(id)
+    expect(names(host)).toContain('Dana')
+  })
+
+  it('a player who leaves is not taken for a new one', async () => {
+    const { host, bob } = await threePlayers()
+    bob.leave()
+    await flush()
+    expect(names(host)).toEqual(['Hana', 'Chen'])
+    bob.join('Bob') // as someone new
+    await flush()
+    expect(names(host)).toEqual(['Hana', 'Chen', 'Bob'])
+  })
+
+  it('two quick messages both count', async () => {
+    const { host, bob, chen } = await threePlayers()
+    host.startWriting()
+    await flush()
+    // All before the bridge has sent any of the relay's states back.
+    bob.submit({ label: 'Owl' })
+    chen.submit({ label: 'Cat' })
+    host.submit({ label: 'Fox' })
+    host.deal() // refused if one of the entries was lost
+    await flush()
+    expect(host.state.value?.players.map((p) => p.entry?.label)).toEqual(['Fox', 'Owl', 'Cat'])
+    host.deal()
+    host.pass()
+    await flush()
+    for (const r of [host, bob, chen]) expect(r.state.value).toEqual(host.state.value)
+    expect(chen.state.value?.phase).toBe('playing')
+  })
+
+  it('the relay sets its state once per change, also when several are on their way', async () => {
+    const { host } = await threePlayers()
+    const room = await stranger()
+    const versions: number[] = []
+    room.onChange(() => versions.push((room.state as GameState).version))
+    const { version } = host.state.value!
+    host.startWriting()
+    host.submit({ label: 'Fox' })
+    await flush()
+    await flush()
+    expect(versions).toEqual([version + 1, version + 2])
   })
 
   it('the relay leaving hands the room to the next player', async () => {
@@ -242,38 +320,47 @@ describe('useRoom over the in-memory bridge', () => {
     const hostStorage = memoryStorage()
     hostRoom({ code: 'ABCDE', theme: 'Animals', name: 'Hana' }, { storage: hostStorage })
     const host = open('ABCDE', hostStorage).room
-    const screen = inScope(() => useScreen('ABCDE', { bridge: hub.createClient() }))
+    const screen = openScreen()
     await flush()
     host.leave()
     await flush()
     expect(screen.state.value?.closed).toBe(true)
   })
 
-  it('sends one snapshot per heartbeat, however many players ping', async () => {
-    const hostStorage = memoryStorage()
-    hostRoom({ code: 'ABCDE', theme: 'Animals', name: 'Hana' }, { storage: hostStorage })
-    const bridge = hub.createClient()
-    const publish = vi.spyOn(bridge, 'publish')
-    open('ABCDE', hostStorage, bridge)
-    const bob = open('ABCDE').room
-    bob.join('Bob')
+  it('a room without any of its players is closed, until one comes back', async () => {
+    const { tabs, hostStorage } = await threePlayers()
+    const screen = openScreen()
+    const storage = memoryStorage()
+    joinRoom('ABCDE', 'Late', storage)
     await flush()
-    publish.mockClear()
-    hostStorage.removeItem(storageKeys.state('ABCDE'))
-    vi.advanceTimersByTime(HEARTBEAT_MS)
+    for (const tab of Object.values(tabs)) tab.scope.stop() // nobody pressed "Leave room"
+    const late = open('ABCDE', storage).room
+    await wait(AWAY_AFTER_MS - 1)
+    expect([screen.closed.value, late.closed.value]).toEqual([false, false])
+    await wait(1)
+    expect([screen.closed.value, late.closed.value]).toEqual([true, true])
+    const wrapper = mount(RoomScreen, { ...withRouter(), props: { room: late } })
+    expect(wrapper.text()).toContain('This room was closed')
+
+    open('ABCDE', hostStorage)
     await flush()
-    // Bob's ping only refreshes lastSeen: it is neither broadcast on its own nor persisted.
-    expect(publish).toHaveBeenCalledTimes(1)
-    expect(hostStorage.getItem(storageKeys.state('ABCDE'))).toBeNull()
+    expect(screen.closed.value).toBe(false)
+    expect(late.me.value?.name).toBe('Late')
   })
 
-  it('checks in right away when a background tab becomes visible', async () => {
-    const { host, bob } = await threePlayers()
-    vi.setSystemTime(Date.now() + HEARTBEAT_MS / 2) // no timer has fired yet
-    document.dispatchEvent(new Event('visibilitychange'))
+  it('a room whose last player left while offline ends up closed too', async () => {
+    const hostStorage = memoryStorage()
+    hostRoom({ code: 'ABCDE', theme: 'Animals', name: 'Hana' }, { storage: hostStorage })
+    const host = open('ABCDE', hostStorage).room
+    const screen = openScreen()
     await flush()
-    const bobId = bob.me.value!.id
-    expect(host.state.value?.players.find((p) => p.id === bobId)?.lastSeen).toBe(Date.now())
+    hub.stop()
+    host.leave()
+    hub.start()
+    await flush()
+    expect(screen.state.value?.closed).toBeUndefined() // the bridge never heard of it
+    await wait()
+    expect(screen.closed.value).toBe(true)
   })
 
   it('a duplicated creator tab gives up the copied seat instead of becoming a second relay', async () => {
@@ -284,10 +371,10 @@ describe('useRoom over the in-memory bridge', () => {
       copy.setItem(key, hostStorage.getItem(key)!)
     const { seats, answer } = deferredSeats()
     const bridge = hub.createClient()
-    const publish = vi.spyOn(bridge, 'publish')
+    const join = vi.spyOn(bridge, 'join')
     const dup = open('ABCDE', copy, bridge, { seats }).room
     await flush()
-    expect(publish).not.toHaveBeenCalled() // stays offline until the check answers
+    expect(join).not.toHaveBeenCalled() // stays offline until the check answers
     answer(false)
     await flush()
     expect(dup.isRelay.value).toBe(false)
@@ -296,27 +383,22 @@ describe('useRoom over the in-memory bridge', () => {
     expect(names(host)).toEqual(['Hana', 'Bob', 'Chen'])
   })
 
-  it('queues the final "room closed" update instead of dropping it while offline', async () => {
-    const hostStorage = memoryStorage()
-    hostRoom({ code: 'ABCDE', theme: 'Animals', name: 'Hana' }, { storage: hostStorage })
-    const bridge = hub.createClient()
-    const publish = vi.spyOn(bridge, 'publish')
-    open('ABCDE', hostStorage, bridge).room.leave()
-    const closing = publish.mock.calls.filter(
-      ([, data]) => (data as { state?: { closed?: boolean } }).state?.closed,
-    )
-    expect(closing.map(([, , opts]) => opts?.volatile)).toEqual([false])
-  })
-
   it('a presentation screen follows the room without becoming a player', async () => {
     const { host, bob } = await threePlayers()
-    const screen = inScope(() => useScreen('ABCDE', { bridge: hub.createClient() }))
+    const screen = openScreen()
     await flush()
     expect(screen.state.value?.players.map((p) => p.name)).toEqual(['Hana', 'Bob', 'Chen'])
     expect(names(host)).toEqual(['Hana', 'Bob', 'Chen'])
     bob.startWriting()
     await flush()
     expect(screen.state.value?.phase).toBe('writing')
+    // Not after a takeover or a restart of the bridge either.
+    scopes[0]!.stop()
+    await wait()
+    hub.stop()
+    hub.start()
+    await wait()
+    expect(names(bob)).toEqual(['Hana', 'Bob', 'Chen'])
   })
 
   it('plays two rounds with points and finishes with a winner', async () => {
@@ -349,22 +431,10 @@ describe('useRoom over the in-memory bridge', () => {
     expect(winners(bob.state.value!).length).toBeGreaterThan(0)
   })
 
-  it('someone opening a finished game does not start a hello loop', async () => {
-    const { host } = await threePlayers()
-    host.state.value = { ...host.state.value!, phase: 'over' }
-    const bridge = hub.createClient()
-    const publish = vi.spyOn(bridge, 'publish')
-    const storage = memoryStorage()
-    joinRoom('ABCDE', 'Late', storage)
-    open('ABCDE', storage, bridge)
-    for (let i = 0; i < 10; i++) await flush()
-    const hellos = sent(publish).filter((d) => (d as { type?: string }).type === 'hello')
-    expect(hellos).toHaveLength(1)
-  })
-
   it('someone opening a finished game is told so, with the final standings', async () => {
     const { host } = await threePlayers()
-    host.state.value = { ...host.state.value!, phase: 'over' }
+    ;(await stranger()).setState({ ...host.state.value!, phase: 'over', version: 99 })
+    await flush()
     const storage = memoryStorage()
     joinRoom('ABCDE', 'Late', storage)
     const late = open('ABCDE', storage).room
@@ -374,170 +444,249 @@ describe('useRoom over the in-memory bridge', () => {
     expect(wrapper.text()).toContain('Hana')
   })
 
+  it('a finished game keeps its standings after everyone has left', async () => {
+    const { host, tabs } = await threePlayers()
+    ;(await stranger()).setState({ ...host.state.value!, phase: 'over', version: 99 })
+    const screen = openScreen()
+    await flush()
+    for (const tab of Object.values(tabs)) tab.scope.stop()
+    await wait()
+    expect(screen.state.value?.phase).toBe('over')
+    expect(screen.closed.value).toBe(false)
+    expect(screen.hostAlive.value).toBe(true) // nobody has to take over any more
+  })
+
   it('picks up a connection that opened during the seat check', async () => {
-    const bridge = hub.createClient()
-    setStatus(bridge, 'connecting')
+    hub.stop()
     const { seats, answer } = deferredSeats()
     const storage = memoryStorage()
     joinRoom('ABCDE', 'Dana', storage)
-    const room = open('ABCDE', storage, bridge, { seats }).room
-    setStatus(bridge, 'open') // opened while we weren't listening yet
+    const room = open('ABCDE', storage, hub.createClient(), { seats }).room
+    expect(room.connection.value).toBe('connecting')
+    hub.start()
     answer(true)
     await flush()
     expect(room.connection.value).toBe('open')
   })
 
-  it('notices when the relay goes quiet', async () => {
-    const { bob, chen, tabs } = await threePlayers()
-    expect(bob.hostAlive.value).toBe(true)
-    tabs.host.scope.stop()
-    // Offline tabs never take over; on their own they can only tell the relay is gone.
-    setStatus(tabs.bob.bridge, 'connecting')
-    setStatus(tabs.chen.bridge, 'connecting')
-    vi.advanceTimersByTime(AWAY_AFTER_MS + HEARTBEAT_MS)
+  it('a player who is back in time never counts as away', async () => {
+    const { host, tabs } = await threePlayers()
+    tabs.chen.scope.stop()
+    await wait(AWAY_AFTER_MS - 1)
+    const again = open('ABCDE', tabs.chen.storage)
+    await wait()
+    expect(awayNames(host)).toEqual([])
+    again.scope.stop()
+    await wait()
+    expect(awayNames(host)).toEqual(['Chen'])
+    open('ABCDE', tabs.chen.storage)
     await flush()
-    expect(bob.hostAlive.value).toBe(false)
-    expect(bob.isRelay.value || chen.isRelay.value).toBe(false)
+    expect(awayNames(host)).toEqual([])
   })
 
-  it('a reloaded relay treats everyone as just seen', async () => {
-    const { hostStorage } = await threePlayers()
-    vi.advanceTimersByTime(AWAY_AFTER_MS * 3) // the saved lastSeen times are now stale
-    scopes[0]!.stop()
-    const host = open('ABCDE', hostStorage).room
-    const s = host.state.value!
-    expect(s.players.every((p) => p.lastSeen === Date.now())).toBe(true)
-  })
-
-  it('a reloaded relay is not ignored after many pings', async () => {
-    const { bob, hostStorage } = await threePlayers()
-    for (let i = 0; i < 5; i++) {
-      vi.advanceTimersByTime(HEARTBEAT_MS)
-      await flush()
-    }
-    scopes[0]!.stop()
-    const host = open('ABCDE', hostStorage).room
-    await flush()
+  it('a missing voter decides the vote once they count as away', async () => {
+    const { host, bob, chen, tabs } = await threePlayers()
+    const rooms = [host, bob, chen]
     host.startWriting()
     await flush()
-    expect(bob.state.value?.phase).toBe('writing')
+    rooms.forEach((r) => r.submit({ label: 'x' }))
+    await flush()
+    host.deal()
+    await flush()
+    const guesser = rooms.find((r) => r.me.value?.id === host.state.value!.turn)!
+    const [voter, missing] = rooms.filter((r) => r !== guesser).reverse() as [Room, Room]
+    // The relay has to stay: let someone else be the one who is missing.
+    const [stays, goes] = missing === host ? [missing, voter] : [voter, missing]
+    guesser.guess()
+    await flush()
+    stays.vote(true)
+    Object.values(tabs)
+      .find((t) => t.room === goes)!
+      .scope.stop()
+    await flush()
+    expect(host.state.value?.guess).toBeDefined()
+    await wait()
+    for (const r of [guesser, stays]) {
+      expect(r.state.value?.guess).toBeUndefined()
+      expect(r.state.value?.roundScores[guesser.me.value!.id]).toBe(2)
+    }
   })
 
-  it('rejects snapshots carrying unsafe links', async () => {
-    const storage = memoryStorage()
-    joinRoom('ABCDE', 'Dana', storage)
-    const dana = open('ABCDE', storage).room
+  it('rejects states carrying unsafe links', async () => {
+    const dana = open('ABCDE').room
     const forged = hostRoom(
       { code: 'ABCDE', theme: 'x', name: 'Mallory' },
       { storage: memoryStorage() },
     )
     forged.players[0]!.entry = { label: 'Click me', sourceUrl: 'javascript:alert(1)' }
-    hub
-      .createClient()
-      .publish(roomTopic('ABCDE'), { type: 'state', from: forged.hostId, state: forged })
+    ;(await stranger()).setState(forged)
     await flush()
     expect(dana.state.value).toBeNull()
   })
 
-  it('a stranger cannot take over the room with a forged state', async () => {
-    const { bob } = await threePlayers()
-    const evil = hub.createClient()
-    evil.publish(roomTopic('ABCDE'), {
-      type: 'state',
-      from: 'evil',
-      state: { ...bob.state.value!, hostId: 'evil', version: 999, theme: 'Hacked' },
-    })
+  it.each<[string, (s: GameState) => unknown]>([
+    ['one with a stranger as relay', (s) => ({ ...s, hostId: 'evil', version: 999 })],
+    ['a broken one', (s) => ({ ...s, players: 'none', version: 999 })],
+    ['an older one', (s) => ({ ...s, hostId: s.players[2]!.id, version: s.version - 1 })],
+    ['none at all', () => null],
+  ])('nobody follows a state that is wrong, and the relay replaces it: %s', async (_, forge) => {
+    const { host, bob } = await threePlayers()
+    const room = await stranger()
+    room.setState(forge(host.state.value!))
     await flush()
-    expect(bob.state.value?.theme).toBe('Animals')
+    expect(bob.state.value).toEqual(host.state.value)
+    expect(room.state).toEqual(host.state.value)
+    // Not only the first time.
+    room.setState(forge(host.state.value!))
+    await flush()
+    expect(room.state).toEqual(host.state.value)
   })
 
-  it('ignores an older snapshot even when it names a real player as relay', async () => {
-    const { bob, chen } = await threePlayers()
-    const s = bob.state.value!
-    hub.createClient().publish(roomTopic('ABCDE'), {
-      type: 'state',
-      from: chen.me.value!.id,
-      state: { ...s, hostId: chen.me.value!.id, version: s.version - 1, theme: 'Old' },
+  describe('when a tab wakes up', () => {
+    /** The device's clock went on, but no timer ran and nothing arrived. */
+    const sleep = (ms: number) => {
+      const now = Date.now() + ms
+      vi.spyOn(Date, 'now').mockReturnValue(now)
+    }
+    afterEach(() => void vi.restoreAllMocks())
+
+    it('it first hears who came back meanwhile', async () => {
+      const { bob, tabs } = await threePlayers()
+      tabs.host.scope.stop()
+      await wait(1000)
+      sleep(10 * AWAY_AFTER_MS)
+      await wait() // the timer is overdue, and goes off before anything arrives
+      expect(bob.isRelay.value).toBe(false)
+      open('ABCDE', tabs.host.storage)
+      await wait()
+      expect(bob.isRelay.value).toBe(false)
+      expect(awayNames(bob)).toEqual([])
     })
-    await flush()
-    expect(bob.state.value?.theme).toBe('Animals')
+
+    it('it still takes over from a host who stays away', async () => {
+      const { bob, tabs } = await threePlayers()
+      tabs.host.scope.stop()
+      await wait(1000)
+      sleep(10 * AWAY_AFTER_MS)
+      await wait()
+      await wait(WAKE_UP_MS)
+      expect(bob.isRelay.value).toBe(true)
+    })
   })
 
-  describe('when the relay goes quiet', () => {
+  describe('when the bridge restarts', () => {
+    it('nobody becomes host or counts as away because the others come back later', async () => {
+      const { host, bob, tabs } = await threePlayers()
+      const screen = openScreen()
+      await flush()
+      const before = host.state.value
+      // Bob is back at once; the others are still reconnecting, to what is the same room.
+      hub.stop()
+      tabs.host.scope.stop()
+      tabs.chen.scope.stop()
+      await wait(2 * AWAY_AFTER_MS) // however long it took, it doesn't count
+      expect(bob.connection.value).toBe('connecting')
+      hub.start()
+      await wait(10_000)
+      expect(bob.isRelay.value).toBe(false)
+      expect([bob.hostAlive.value, screen.hostAlive.value]).toEqual([true, true])
+      const hostAgain = open('ABCDE', tabs.host.storage).room
+      const chenAgain = open('ABCDE', tabs.chen.storage).room
+      await wait(2 * AWAY_AFTER_MS)
+      for (const r of [hostAgain, bob, chenAgain]) expect(r.state.value).toEqual(before)
+    })
+
+    it('the wait for someone who was missing starts over', async () => {
+      const { bob, tabs } = await threePlayers()
+      tabs.host.scope.stop()
+      await wait(AWAY_AFTER_MS - 1)
+      hub.stop()
+      hub.start()
+      await wait(AWAY_AFTER_MS - 1)
+      expect(bob.isRelay.value).toBe(false)
+      await wait(1)
+      expect(bob.isRelay.value).toBe(true)
+    })
+
+    it('who was away stays away', async () => {
+      const { host, tabs } = await threePlayers()
+      tabs.chen.scope.stop()
+      await wait()
+      expect(awayNames(host)).toEqual(['Chen'])
+      hub.stop()
+      hub.start()
+      await flush()
+      expect(awayNames(host)).toEqual(['Chen'])
+    })
+
+    it('what the relay did meanwhile reaches the others', async () => {
+      const { host, bob } = await threePlayers()
+      hub.stop()
+      host.startWriting()
+      host.submit({ label: 'Fox' })
+      await flush()
+      expect(bob.state.value?.phase).toBe('lobby')
+      hub.start()
+      await flush()
+      expect(bob.state.value).toEqual(host.state.value)
+      expect(bob.state.value?.players[0]!.entry?.label).toBe('Fox')
+    })
+  })
+
+  describe('when the relay is gone', () => {
     const relays = (rooms: Room[]) => rooms.filter((r) => r.isRelay.value)
-    const hostIds = (states: (GameState | null)[]) => new Set(states.map((s) => s?.hostId))
 
     it('the next player takes over, and everyone follows', async () => {
-      const { host, bob, chen, tabs } = await threePlayers()
-      const screen = inScope(() => useScreen('ABCDE', { bridge: hub.createClient() }))
+      const { bob, chen, tabs } = await threePlayers()
+      const screen = openScreen()
       await flush()
-      const hanaId = host.me.value!.id
       tabs.host.scope.stop() // the creator's laptop dies
-      await vi.advanceTimersByTimeAsync(AWAY_AFTER_MS + HEARTBEAT_MS)
-      await flush()
+      await wait(AWAY_AFTER_MS - 1)
+      expect(relays([bob, chen])).toEqual([])
+      await wait(1)
       expect(relays([bob, chen])).toEqual([bob])
-      expect(hostIds([bob.state.value, chen.state.value, screen.state.value])).toEqual(
-        new Set([bob.me.value!.id]),
-      )
+      for (const s of [bob, chen, screen]) expect(s.state.value?.hostId).toBe(bob.me.value!.id)
       expect(chen.hostAlive.value).toBe(true)
       expect(screen.relayChanged.value).toBe(true)
       // The old relay counts as away, so it can be skipped or removed by the usual rules.
-      const s = bob.state.value!
-      expect(
-        isAway(
-          s.players.find((p) => p.id === hanaId)!,
-          s.sentAt,
-        ),
-      ).toBe(true)
+      expect(awayNames(chen)).toEqual(['Hana'])
       expect(tabs.bob.storage.getItem(storageKeys.state('ABCDE'))).not.toBeNull()
 
       chen.startWriting()
       await flush()
       expect(screen.state.value?.phase).toBe('writing')
+      await wait()
+      expect(screen.relayChanged.value).toBe(false)
     })
 
-    it('the player after that waits a little longer, and takes over if needed', async () => {
-      const { bob, chen, tabs } = await threePlayers()
+    it('the first in seat order who is there takes over, without waiting for the others', async () => {
+      const { chen, tabs } = await threePlayers()
       expect(names(chen)).toEqual(['Hana', 'Bob', 'Chen'])
       tabs.host.scope.stop()
-      tabs.bob.scope.stop() // Bob's tab is gone too
-      await vi.advanceTimersByTimeAsync(AWAY_AFTER_MS + HEARTBEAT_MS)
-      await flush()
-      expect(chen.isRelay.value).toBe(false) // still waiting for Bob
-      await vi.advanceTimersByTimeAsync(TAKEOVER_STAGGER_MS)
-      await flush()
+      await wait(AWAY_AFTER_MS / 2)
+      tabs.bob.scope.stop() // Bob's tab is gone too, but not long enough to be away
+      await wait(AWAY_AFTER_MS / 2)
       expect(chen.isRelay.value).toBe(true)
-      expect(bob.isRelay.value).toBe(false)
+      expect(awayNames(chen)).toEqual(['Hana'])
     })
 
-    it('two tabs that both took over settle on one relay', async () => {
+    it('two relays at the same version settle on one', async () => {
       const { bob, chen, tabs } = await threePlayers()
-      const screen = inScope(() => useScreen('ABCDE', { bridge: hub.createClient() }))
-      await flush()
+      const [bobId, chenId] = [bob.me.value!.id, chen.me.value!.id]
       tabs.host.scope.stop()
-      // Nobody hears Bob take over, so Chen takes over as well.
-      const mute = vi.spyOn(tabs.bob.bridge, 'publish').mockImplementation(() => false)
-      const chenSends = vi.spyOn(tabs.chen.bridge, 'publish')
-      await vi.advanceTimersByTimeAsync(AWAY_AFTER_MS + TAKEOVER_STAGGER_MS + HEARTBEAT_MS)
+      await wait()
+      // Chen's tab took over as well, at the same moment.
+      ;(await stranger()).setState({ ...bob.state.value!, hostId: chenId })
       await flush()
-      const relayedBy = (spy: typeof mute, id: string) =>
-        sent(spy).some((d) => (d as { state?: GameState }).state?.hostId === id)
-      expect(relayedBy(mute, bob.me.value!.id)).toBe(true)
-      expect(relayedBy(chenSends, chen.me.value!.id)).toBe(true)
-      mute.mockRestore()
-      await vi.advanceTimersByTimeAsync(2 * HEARTBEAT_MS)
-      await flush()
+      const winner = [bobId, chenId].sort()[0]
       expect(relays([bob, chen])).toHaveLength(1)
-      const states = [bob.state.value, chen.state.value, screen.state.value]
-      expect(hostIds(states).size).toBe(1)
-      // Same version on both sides: the lower id won.
-      expect([...hostIds(states)][0]).toBe([bob.me.value!.id, chen.me.value!.id].sort()[0])
+      for (const r of [bob, chen]) expect(r.state.value?.hostId).toBe(winner)
     })
 
     it('a relay that comes back steps down instead of rolling the room back', async () => {
       const { bob, chen, tabs, hostStorage } = await threePlayers()
       tabs.host.scope.stop()
-      await vi.advanceTimersByTimeAsync(AWAY_AFTER_MS + HEARTBEAT_MS)
+      await wait()
       chen.startWriting()
       await flush()
       expect(bob.state.value?.phase).toBe('writing')
@@ -550,17 +699,7 @@ describe('useRoom over the in-memory bridge', () => {
       expect(hostStorage.getItem(storageKeys.state('ABCDE'))).toBeNull()
       expect(chen.state.value).toMatchObject({ phase: 'writing', hostId: bob.me.value!.id })
       expect(hana.me.value?.name).toBe('Hana') // still seated
-    })
-
-    it('a tab that wakes up from sleep neither takes over nor counts everyone as gone', async () => {
-      const { host, bob } = await threePlayers()
-      vi.setSystemTime(Date.now() + 3 * AWAY_AFTER_MS) // the whole laptop slept
-      document.dispatchEvent(new Event('visibilitychange'))
-      await flush()
-      expect(host.isRelay.value).toBe(true)
-      expect(bob.isRelay.value).toBe(false)
-      const s = host.state.value!
-      expect(s.players.some((p) => isAway(p, s.sentAt))).toBe(false)
+      expect(awayNames(bob)).toEqual([])
     })
 
     it('spectators never take over', async () => {
@@ -571,28 +710,14 @@ describe('useRoom over the in-memory bridge', () => {
       await flush()
       bob.deal()
       await flush()
-      const storage = memoryStorage()
-      joinRoom('ABCDE', 'Zed', storage)
-      const zed = open('ABCDE', storage).room
+      const zed = open('ABCDE').room
+      zed.join('Zed')
       await flush()
       expect(zed.me.value?.spectator).toBe(true)
       for (const tab of Object.values(tabs)) tab.scope.stop()
-      await vi.advanceTimersByTimeAsync(5 * AWAY_AFTER_MS)
-      await flush()
+      await wait(5 * AWAY_AFTER_MS)
       expect(zed.isRelay.value).toBe(false)
       expect(zed.hostAlive.value).toBe(false)
-    })
-
-    it('queues the handoff snapshot instead of dropping it while offline', async () => {
-      const { host, tabs } = await threePlayers()
-      const publish = vi.spyOn(tabs.host.bridge, 'publish')
-      const hanaId = host.me.value!.id
-      host.leave()
-      const handoffs = publish.mock.calls.filter(([, data]) => {
-        const s = (data as { state?: GameState }).state
-        return s !== undefined && s.hostId !== hanaId
-      })
-      expect(handoffs.map(([, , opts]) => opts?.volatile)).toEqual([false])
     })
   })
 })

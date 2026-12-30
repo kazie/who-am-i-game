@@ -59,8 +59,7 @@ function skip() {
 const skipLabel = computed(() => {
   const p = turnPlayer.value
   if (!p) return ''
-  if (isAway(p, props.state.sentAt) && !isHost(props.state, from.value))
-    return `${p.name} is away: skip their turn`
+  if (isAway(p) && !isHost(props.state, from.value)) return `${p.name} is away: skip their turn`
   return `Skip ${p.name}'s turn`
 })
 </script>

@@ -65,6 +65,7 @@ export function staticRoom(
     ),
     hostAlive: computed(() => opts.hostAlive ?? true),
     relayChanged: computed(() => opts.relayChanged ?? false),
+    closed: computed(() => state?.closed ?? false),
     connection: ref(opts.connection ?? 'open'),
     ...actions,
   }

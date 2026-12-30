@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import ScreenBoard from '../components/ScreenBoard.vue'
 import * as fixtures from '../fixtures'
 import type { GameState } from '../game/protocol'
-import { isStateMessage } from '../game/protocol'
+import { isGameState } from '../game/protocol'
 import { PACKS } from '../game/packs'
 import { activePlayers, identityOf, winners } from '../game/reducer'
 import { bigCatsEntries, bigCatsSteps } from './bigCats'
@@ -21,8 +21,7 @@ describe('the Big cats example', () => {
         (v): v is GameState => typeof v === 'object' && 'phase' in v,
       ),
     ]
-    for (const state of states)
-      expect(isStateMessage({ type: 'state', from: state.hostId, state })).toBe(true)
+    for (const state of states) expect(isGameState(state)).toBe(true)
   })
 
   it('uses real Wikipedia pictures for every card: example, story fixtures and packs', () => {

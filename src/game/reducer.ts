@@ -4,15 +4,12 @@ import type { ClientMessage, Entry, GameState, Player } from './protocol'
 import { clip, LIMITS } from './protocol'
 
 export { MIN_PLAYERS }
-// Hidden tabs only get timers about once a minute, so stay well above that.
-export const AWAY_AFTER_MS = 75_000
 
 export function createRoom(opts: {
   code: string
   theme: string
   hostId: string
   hostName: string
-  now: number
   /** Play with a ready-made pack instead of writing entries; its theme wins. */
   pack?: string
 }): GameState {
@@ -23,7 +20,7 @@ export function createRoom(opts: {
     ...(pack ? { pack: pack.id } : {}),
     hostId: opts.hostId,
     phase: 'lobby',
-    players: [newPlayer(opts.hostId, opts.hostName, opts.now, false)],
+    players: [newPlayer(opts.hostId, opts.hostName, false)],
     kicked: [],
     assignments: {},
     endVotes: [],
@@ -32,12 +29,11 @@ export function createRoom(opts: {
     roundScores: {},
     finishVotes: [],
     version: 1,
-    sentAt: opts.now,
   }
 }
 
-function newPlayer(id: string, name: string, now: number, spectator: boolean): Player {
-  return { id, name: clip(name, LIMITS.name), lastSeen: now, spectator, solved: false }
+function newPlayer(id: string, name: string, spectator: boolean): Player {
+  return { id, name: clip(name, LIMITS.name), spectator, solved: false }
 }
 
 export const playerById = (s: GameState, id: string | undefined) =>
@@ -93,22 +89,22 @@ export const keepsCard = (s: GameState, p: Player) =>
 
 /**
  * The room's host: the player whose tab relays it (the creator, until that tab leaves or
- * goes quiet). Only the host can move anyone's turn on or remove anyone.
+ * is gone). Only the host can move anyone's turn on or remove anyone.
  */
 export const isHost = (s: GameState, id: string | undefined) => id !== undefined && s.hostId === id
 
-/** `now` is the relay's clock; clients pass the snapshot's `sentAt`. */
-export const isAway = (p: Player, now: number) => now - p.lastSeen > AWAY_AFTER_MS
+/** The relay decides who is away (`markAway`), so that everyone counts votes the same. */
+export const isAway = (p: Player) => p.away === true
 
 /**
- * Who would take over relaying the room, in order: the active players who are around,
- * in seat order, except the relay itself. Spectators never relay.
+ * Who relays the room after the current relay, when it leaves or is gone: the first active
+ * player in seat order who is around. Spectators never relay.
  */
-export const nextRelays = (s: GameState, now: number = s.sentAt) =>
-  activePlayers(s).filter((p) => !isHost(s, p.id) && !isAway(p, now))
+export const nextRelay = (s: GameState, around = (p: Player) => !isAway(p)) =>
+  activePlayers(s).find((p) => !isHost(s, p.id) && around(p))
 
 /**
- * This tab starts relaying the room, because the relay went quiet. Not a message: it
+ * This tab starts relaying the room, because the relay is gone. Not a message: it
  * happens in the tab that takes over, and the higher version makes everyone follow it.
  */
 export const takeOver = (s: GameState, id: string): GameState => ({
@@ -117,11 +113,16 @@ export const takeOver = (s: GameState, id: string): GameState => ({
   version: s.version + 1,
 })
 
-/** Moves every lastSeen by `offset` ms, e.g. from the old relay's clock to this tab's. */
-export const shiftClock = (s: GameState, offset: number): GameState =>
-  offset === 0
-    ? s
-    : { ...s, players: s.players.map((p) => ({ ...p, lastSeen: p.lastSeen + offset })) }
+/**
+ * The relay notes who is away now, and counts open votes again: a missing voter may have
+ * been all they waited for. Not a message, so nobody else can call a player away. Returns
+ * the same object when nothing changed.
+ */
+export function markAway(s: GameState, away: (p: Player) => boolean): GameState {
+  if (isTerminal(s) || s.players.every((p) => isAway(p) === away(p))) return s
+  const players = s.players.map((p) => ({ ...p, away: away(p) || undefined }))
+  return { ...settle({ ...s, players }), version: s.version + 1 }
+}
 
 const majority = (n: number) => Math.floor(n / 2) + 1
 
@@ -130,11 +131,11 @@ const majority = (n: number) => Math.floor(n / 2) + 1
  * too); away players don't block it, but a vote they already cast still counts.
  * A strict majority of the eligible voters decides.
  */
-export function tally(s: GameState, now: number = s.sentAt) {
+export function tally(s: GameState) {
   const g = s.guess
   if (!g) return undefined
   const eligible = activePlayers(s).filter(
-    (p) => p.id !== g.playerId && (g.votes[p.id] !== undefined || !isAway(p, now)),
+    (p) => p.id !== g.playerId && (g.votes[p.id] !== undefined || !isAway(p)),
   )
   const votes = eligible.map((p) => g.votes[p.id]).filter((v) => v !== undefined)
   const yes = votes.filter(Boolean).length
@@ -152,19 +153,18 @@ export function tally(s: GameState, now: number = s.sentAt) {
 }
 
 /** How many of `voters` count, and how many it takes: a majority of the players around. */
-function majorityOf(s: GameState, voters: string[], now: number) {
-  const around = activePlayers(s).filter((p) => voters.includes(p.id) || !isAway(p, now))
+function majorityOf(s: GameState, voters: string[]) {
+  const around = activePlayers(s).filter((p) => voters.includes(p.id) || !isAway(p))
   const votes = around.filter((p) => voters.includes(p.id)).length
   const needed = majority(around.length)
   return { votes, needed, reached: votes >= needed }
 }
 
 /** Votes to end this round early. */
-export const endTally = (s: GameState, now: number = s.sentAt) => majorityOf(s, s.endVotes, now)
+export const endTally = (s: GameState) => majorityOf(s, s.endVotes)
 
 /** Votes, between rounds, to finish the whole game. */
-export const finishTally = (s: GameState, now: number = s.sentAt) =>
-  majorityOf(s, s.finishVotes, now)
+export const finishTally = (s: GameState) => majorityOf(s, s.finishVotes)
 
 /** Everyone in the room by total points, best first; equal totals share a rank. */
 export function standings(s: GameState) {
@@ -219,19 +219,14 @@ export const winnerNames = (s: GameState) =>
  * over, unless everyone else still guessing is away: then it's simply the next seat (whose
  * turn anyone can skip), so the turn never bounces straight back to `after`.
  */
-function nextTurn(
-  s: GameState,
-  after: string | undefined,
-  now: number,
-  leaving?: string,
-): string | undefined {
+function nextTurn(s: GameState, after: string | undefined, leaving?: string): string | undefined {
   const order = activePlayers(s)
   const start = order.findIndex((p) => p.id === after)
   const ahead = Array.from(
     { length: order.length },
     (_, i) => order[(start + i + 1) % order.length]!,
   ).filter((p) => !p.solved && p.id !== leaving)
-  return (ahead.find((p) => p.id !== after && !isAway(p, now)) ?? ahead[0])?.id
+  return (ahead.find((p) => p.id !== after && !isAway(p)) ?? ahead[0])?.id
 }
 
 /** Drops the per-turn fields. */
@@ -249,14 +244,13 @@ const finish = (s: GameState): GameState => ({ ...withoutTurn(s), phase: 'finish
  */
 function finishTurn(
   s: GameState,
-  now: number,
   { counted = true, leaving }: { counted?: boolean; leaving?: string } = {},
 ): GameState {
   const done =
     counted && s.turn
       ? { ...s, turnsTaken: { ...s.turnsTaken, [s.turn]: turnsOf(s, s.turn) + 1 } }
       : s
-  const turn = nextTurn(done, s.turn, now, leaving)
+  const turn = nextTurn(done, s.turn, leaving)
   return turn ? { ...withoutTurn(done), turn } : finish(done)
 }
 
@@ -275,11 +269,11 @@ function updatePlayer(s: GameState, id: string, f: (p: Player) => Player): GameS
  * out, the card they wrote stays in play for whoever has to guess it, their turn passes on,
  * and what they leave behind can decide an open vote.
  */
-function removePlayer(s: GameState, id: string, now: number, kicked: boolean): GameState {
+function removePlayer(s: GameState, id: string, kicked: boolean): GameState {
   const gone = playerById(s, id)
   if (!gone) return s
   let next =
-    s.phase === 'playing' && s.turn === id ? finishTurn(s, now, { counted: false, leaving: id }) : s
+    s.phase === 'playing' && s.turn === id ? finishTurn(s, { counted: false, leaving: id }) : s
   const { [id]: _assignment, ...assignments } = next.assignments
   next = {
     ...next,
@@ -292,29 +286,15 @@ function removePlayer(s: GameState, id: string, now: number, kicked: boolean): G
       ? { departed: { ...next.departed, [id]: { name: gone.name, entry: gone.entry! } } }
       : {}),
   }
-  return settle(next, now)
-}
-
-export interface ReduceDeps {
-  now: number
-  /** Only `deal` uses it, to shuffle. */
-  rng?: () => number
+  return settle(next)
 }
 
 /**
  * All game rules, run by the relay tab. Returns the same object when nothing changed,
- * so callers can skip broadcasting.
+ * so callers can skip setting the room's state. Only `deal` uses `rng`, to shuffle.
  */
-export function reduce(s: GameState, a: ClientMessage, deps: ReduceDeps): GameState {
-  if (a.type === 'ping') {
-    const touched = apply(s, a, deps)
-    // Time passing can decide an open vote (a voter went away), so the relay's own
-    // heartbeat re-counts. A ping that only refreshes lastSeen keeps the version: it is
-    // not persisted, and a reloaded relay must not fall behind what players have seen.
-    const settled = touched === s ? s : settle(touched, deps.now)
-    return settled === touched ? touched : { ...settled, version: s.version + 1 }
-  }
-  const next = apply(s, a, deps)
+export function reduce(s: GameState, a: ClientMessage, rng?: () => number): GameState {
+  const next = apply(s, a, rng)
   return next === s ? s : { ...next, version: s.version + 1 }
 }
 
@@ -333,33 +313,34 @@ function award(s: GameState, playerId: string): GameState {
   }
 }
 
-/** Resolves a guess, end-vote or finish-vote whose outcome is now certain. */
-function settle(s: GameState, now: number): GameState {
+/**
+ * Resolves a guess, end-vote or finish-vote whose outcome is now certain. After a guess it
+ * looks again: whoever went away may have decided the end-vote too.
+ */
+function settle(s: GameState): GameState {
   if (s.phase === 'finished')
-    return s.finishVotes.length > 0 && finishTally(s, now).reached ? { ...s, phase: 'over' } : s
+    return s.finishVotes.length > 0 && finishTally(s).reached ? { ...s, phase: 'over' } : s
   if (s.phase !== 'playing') return s
-  const t = tally(s, now)
-  if (t?.correct) return finishTurn(award(s, s.guess!.playerId), now)
-  if (t?.wrong) return finishTurn(s, now)
-  return s.endVotes.length > 0 && endTally(s, now).reached ? finish(s) : s
+  const t = tally(s)
+  if (t?.correct) return settle(finishTurn(award(s, s.guess!.playerId)))
+  if (t?.wrong) return settle(finishTurn(s))
+  return s.endVotes.length > 0 && endTally(s).reached ? finish(s) : s
 }
 
 /**
  * Would this action do anything? The UI asks this for every button, so it never
- * restates a rule. Judged at the snapshot's clock.
+ * restates a rule.
  */
-export const can = (s: GameState, a: ClientMessage) => apply(s, a, { now: s.sentAt }) !== s
+export const can = (s: GameState, a: ClientMessage) => apply(s, a) !== s
 
-function apply(s: GameState, a: ClientMessage, { now, rng = Math.random }: ReduceDeps): GameState {
+function apply(s: GameState, a: ClientMessage, rng = Math.random): GameState {
   if (isTerminal(s)) return s
-  const touch = (id: string) => updatePlayer(s, id, (p) => ({ ...p, lastSeen: now }))
   const known = playerById(s, a.from)
   const player = known && !known.spectator ? known : undefined
 
   switch (a.type) {
     case 'hello':
-      if (known) return touch(a.from)
-      if (s.kicked.includes(a.from)) return s
+      if (known || s.kicked.includes(a.from)) return s
       return {
         ...s,
         // While entries are still being written a newcomer can write one too, so a room
@@ -367,16 +348,9 @@ function apply(s: GameState, a: ClientMessage, { now, rng = Math.random }: Reduc
         // the next round.
         players: [
           ...s.players,
-          newPlayer(a.from, a.name, now, s.phase === 'playing' || s.phase === 'finished'),
+          newPlayer(a.from, a.name, s.phase === 'playing' || s.phase === 'finished'),
         ],
       }
-
-    case 'ping':
-      return known ? touch(a.from) : s
-
-    case 'watch':
-      // Only asks for a snapshot, which the relay always sends.
-      return s
 
     case 'leave': {
       if (!known) return s
@@ -384,12 +358,12 @@ function apply(s: GameState, a: ClientMessage, { now, rng = Math.random }: Reduc
       // The relay's tab holds the room: it hands it to the next player who is around, or,
       // with nobody left to take over, the room is gone.
       if (isHost(s, a.from)) {
-        const successor = nextRelays(s, now)[0]
+        const successor = nextRelay(s)
         if (!successor) return { ...s, closed: true }
         next = { ...s, hostId: successor.id }
       }
       // Mid-round the card they wrote stays in play (see removePlayer).
-      return removePlayer(next, a.from, now, false)
+      return removePlayer(next, a.from, false)
     }
 
     case 'startWriting':
@@ -400,7 +374,6 @@ function apply(s: GameState, a: ClientMessage, { now, rng = Math.random }: Reduc
       if (s.phase !== 'writing' || !player || player.entry) return s
       return updatePlayer(s, a.from, (p) => ({
         ...p,
-        lastSeen: now,
         entry: {
           label: clip(a.entry.label, LIMITS.label),
           ...(a.entry.imageUrl ? { imageUrl: a.entry.imageUrl } : {}),
@@ -447,31 +420,31 @@ function apply(s: GameState, a: ClientMessage, { now, rng = Math.random }: Reduc
         ...s,
         guess: { ...s.guess, votes: { ...s.guess.votes, [a.from]: a.correct } },
       }
-      return settle(voted, now)
+      return settle(voted)
     }
 
     case 'pass': {
       if (s.phase !== 'playing' || !player || !s.turn) return s
       const current = playerById(s, s.turn)
-      if (a.from === s.turn) return s.guess ? s : finishTurn(s, now)
+      if (a.from === s.turn) return s.guess ? s : finishTurn(s)
       if (!current) return s
-      const away = isAway(current, now)
+      const away = isAway(current)
       // The host may move anyone's turn on, even mid-guess (someone forgot a button); it
       // counts if they were around. Anyone may skip the turn of a player who has gone away.
-      if (isHost(s, a.from)) return finishTurn(s, now, { counted: !away })
-      return away ? finishTurn(s, now, { counted: false }) : s
+      if (isHost(s, a.from)) return finishTurn(s, { counted: !away })
+      return away ? finishTurn(s, { counted: false }) : s
     }
 
     case 'endVote': {
       const endVotes = toggle(s.endVotes, a.from, a.end)
       if (s.phase !== 'playing' || !player || endVotes === s.endVotes) return s
-      return settle({ ...s, endVotes }, now)
+      return settle({ ...s, endVotes })
     }
 
     case 'finishVote': {
       const finishVotes = toggle(s.finishVotes, a.from, a.finish)
       if (s.phase !== 'finished' || !player || finishVotes === s.finishVotes) return s
-      return settle({ ...s, finishVotes }, now)
+      return settle({ ...s, finishVotes })
     }
 
     case 'kick': {
@@ -481,9 +454,8 @@ function apply(s: GameState, a: ClientMessage, { now, rng = Math.random }: Reduc
       // and players who went away before the cards were dealt: once they are out, an away
       // player's turn is passed over anyway, and a phone that slept a minute must not cost
       // anyone the game. The relay (the host) holds the room, so nobody removes it.
-      const allowed =
-        isHost(s, a.from) || target.spectator || (beforeDeal(s) && isAway(target, now))
-      return allowed ? removePlayer(s, a.playerId, now, true) : s
+      const allowed = isHost(s, a.from) || target.spectator || (beforeDeal(s) && isAway(target))
+      return allowed ? removePlayer(s, a.playerId, true) : s
     }
 
     case 'newRound': {

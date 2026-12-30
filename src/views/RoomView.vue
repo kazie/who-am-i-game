@@ -48,7 +48,7 @@ const rules = room && useRules(browserStorage('localStorage'))
 // another tab takes over), and for everyone while the cards are out.
 useWakeLock(() => {
   const s = room?.state.value
-  if (!room || !s || s.closed || s.phase === 'over') return false
+  if (!room || !s || room.closed.value || s.phase === 'over') return false
   return room.isRelay.value || s.phase === 'playing'
 })
 
